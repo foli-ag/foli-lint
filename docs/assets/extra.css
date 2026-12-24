@@ -1,0 +1,4 @@
+/* Keep rule and group names whole in the coverage tables. */
+td:not(:last-child) code {
+  white-space: nowrap;
+}

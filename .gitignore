@@ -1,0 +1,7 @@
+/.direnv/
+/target/
+/driver/target/
+/examples/notes-api/target/
+/result
+/site/
+/.cache/

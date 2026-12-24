@@ -1,0 +1,1 @@
+aggregates = ["notes_api::state::AppState"]

@@ -1,0 +1,59 @@
+[project]
+site_name = "foli-lint"
+site_url = "https://foli-ag.github.io/foli-lint/"
+site_description = "One command that keeps an Axum application's structure predictable"
+repo_url = "https://github.com/foli-ag/foli-lint"
+repo_name = "foli-ag/foli-lint"
+extra_css = ["assets/extra.css"]
+nav = [
+  { "Get started" = "index.md" },
+  { "Anatomy of an Axum app" = "anatomy.md" },
+  { "Built for LLMs" = "llms.md" },
+  { "Structure" = [
+    { "Project structure" = "structure.md" },
+    { "Workflows" = "workflow.md" },
+  ] },
+  { "Domain" = [
+    { "Models" = "model.md" },
+    { "Stores" = "store.md" },
+    { "Errors" = "error.md" },
+  ] },
+  { "HTTP" = [
+    { "Handlers" = "http/handler.md" },
+    { "Extractors" = "http/extractor.md" },
+    { "Models" = "http/model.md" },
+    { "Responses" = "http/response.md" },
+    { "Routers" = "http/router.md" },
+    { "OpenAPI" = "open-api.md" },
+  ] },
+  { "Reference" = [
+    { "Rule coverage" = "coverage.md" },
+    { "How it runs" = "architecture.md" },
+    { "CI" = "ci.md" },
+  ] },
+]
+
+[project.theme]
+features = [
+  "content.code.copy",
+  "navigation.footer",
+  "navigation.instant",
+  "navigation.sections",
+  "navigation.top",
+  "search.highlight",
+]
+
+[project.theme.icon]
+repo = "fontawesome/brands/github"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to light mode"
