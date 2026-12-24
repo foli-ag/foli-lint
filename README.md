@@ -57,3 +57,7 @@ nix develop -c zensical serve
 ```
 
 `nix build .#docs` builds the site into `result/` and fails on broken links.
+
+## License
+
+[Apache-2.0](LICENSE)
