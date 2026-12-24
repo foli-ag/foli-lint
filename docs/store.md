@@ -1,137 +1,109 @@
-# `store.rs` — proposed rules
+# Stores
 
-A feature owns one store. The caller supplies the database connection or transaction and decides when to commit. The store applies domain rules, runs queries and takes locks through that borrow.
+A store runs queries for one feature. It borrows a connection or transaction from the caller. That’s what lets a [workflow](workflow.md#commit-related-changes-together) save a note and write an audit entry in the same transaction, even though different stores do the work.
+
+## Borrow the caller’s connection
+
+Here’s a store for a PostgreSQL version of the [notes API](anatomy.md):
 
 ```rust
-// account/store.rs
-pub(crate) trait AccountExt: AsMut<PgConnection> + Sized {
-    fn account(&mut self) -> AccountStore<'_, Self> {
-        AccountStore { connection: self }
+// src/notes/store.rs
+use sqlx::{PgConnection, PgTransaction};
+
+pub(crate) trait NotesExt: AsMut<PgConnection> + Sized {
+    fn notes(&mut self) -> NotesStore<'_, Self> {
+        NotesStore(self)
     }
 }
 
-impl AccountExt for PgConnection {}
-impl AccountExt for PgTransaction<'_> {}
+impl NotesExt for PgConnection {}
+impl NotesExt for PgTransaction<'_> {}
 
-pub(crate) struct AccountStore<'a, C> {
-    connection: &'a mut C,
+pub(crate) struct NotesStore<'a, C>(&'a mut C);
+```
+
+With `NotesExt` in scope, the caller can write `connection.notes()` or `tx.notes()`. Both borrow the original handle. The store has one private field, a mutable borrow. A named field works just as well as a tuple field.
+
+Pass settings to the operation that needs them. Keep the pool in the workflow or CLI command, which acquires the connection and decides when to begin, commit, or roll back. A store that commits on its own could save the note even if the audit write later fails.
+
+If an operation needs a lock to survive until commit, expose it only on a transaction. You can put that method in `impl NotesStore<'_, PgTransaction<'_>>` or implement the extension trait only for transactions. Check the whole call path: a store borrowing a `PgConnection` might have received it through a transaction.
+
+## Put the query in a file
+
+A store method takes `&mut self`. Put the SQL in the same feature’s `sql/` directory and give SQLx a literal path relative to the package root.
+
+```sql
+-- src/notes/sql/insert.sql
+INSERT INTO notes (body)
+VALUES ($1)
+RETURNING id, body AS text
+```
+
+```rust
+// src/notes/store.rs
+use super::model::Note;
+
+impl<C: AsMut<PgConnection>> NotesStore<'_, C> {
+    pub async fn insert(&mut self, text: &str) -> sqlx::Result<Note> {
+        sqlx::query_file_as!(Note, "src/notes/sql/insert.sql", text)
+            .fetch_one(self.0.as_mut())
+            .await
+    }
 }
 ```
 
-Check the store declaration and accessor once per feature, starting at `store.rs`. Check operations in that module and its children, such as `store/sign_in.rs`. Do not require another store in a child module. Exclude test-only code and generated implementations.
+The [`Note` model](model.md#return-the-row-you-selected) matches the columns in `RETURNING`. The handler can return it as JSON without copying the fields.
 
-## Proposed errors
+If you split the method into `notes/store/insert.rs`, the query stays in `notes/sql/insert.sql`. Inline SQL, `query_scalar!`, and `query_file!` trigger `foli::store_query_file`, even when the statement returns nothing.
 
-### `foli::store_borrowed_db`
+<a id="folistore_query_model"></a>
 
-Require the store's only field to be a private mutable borrow of a connection or transaction. Accept named and tuple fields, including a generic `&mut C` whose database capability is established by the implementations. Reject owned handles, pools, application state and stored settings. Suggest passing settings to the operation instead.
+## Choose the result type
 
-Apply this check to the store, not every struct in the file. A proof such as `VerifiedEmail` can belong beside the operation that alone may construct it.
+Count **columns, not rows**. A list of a thousand IDs is still a one-column result.
 
-### `foli::store_transaction_boundary`
-
-Reject acquiring a connection, starting a transaction, committing or rolling back inside a store. Point to the call and suggest moving it to the workflow or CLI, then calling the store through the borrowed handle. Resolve the database API rather than matching method names such as `begin` or `commit` alone.
-
-### `foli::store_query_file`
-
-Keep SQL in files, including scalar queries. Reject inline SQLx queries (including `query_scalar!`) and `query_file!`. Resolve the query path relative to the crate and require it to stay within the owning feature's `sql/` directory.
-
-For example, `account/passkey/store/sign_in.rs` uses `account/passkey/sql/`, not `account/passkey/store/sql/`. Check the resolved macro and its file argument even when the statement has no output columns.
-
-### `foli::store_query_model`
-
-Use `query_file_as!` for multi-column results. Whenever you choose `query_file_as!`, even for one column, the struct must be defined in the feature's `model/mod.rs`. Resolve the definition through imports, aliases and re-exports. A struct declared in `store.rs`, a child store module or `http/model.rs` is not a valid projection. Suggest moving the projection to the feature's `model/mod.rs`.
-
-```rust
-// account/password/store.rs — Candidate is defined in account/password/model/mod.rs
-sqlx::query_file_as!(Candidate, "src/account/password/sql/candidate.sql", address.as_str())
-    .fetch_optional(&mut *self.0)
-    .await?
-```
-
-When the resolved struct lives in the same feature's legacy `model.rs`, the typed check reports one error at that file, even if several queries or store modules use different structs from it. Move `src/account/password/model.rs` to `src/account/password/model/mod.rs`, for example. Projections from another feature or the wrong module still get an error at each query.
-
-For **zero or one output column**, use `query_file_scalar!` without an exception. Remove any `allow(foli::store_query_model, ...)`, including old statement-local exceptions. Neither `allow` nor `expect` may bypass the projection check.
-
-```rust
-sqlx::query_file_scalar!("src/account/password/sql/expire.sql")
-    .execute(&mut *self.0)
-    .await?;
-```
-
-A one-column query can return many rows. No wrapper struct or attribute is required:
-
-```rust
-let removed = sqlx::query_file_scalar!("src/federation/sql/clean.sql", i64::from(batch.get()))
-    .fetch_one(&mut *self.connection)
-    .await?;
-```
-
-SQLx 0.9 selects the generated constructor from its result metadata. The typed check resolves that constructor: `query_with_result` means no output, and `query_scalar_with_result` proves one scalar column. An unknown constructor proves neither and fails the check. SQLx itself rejects a multi-column scalar query. SQL text, row count and a call to `.execute()` are not evidence of column count.
-
-### `foli::store_accessor` — deny
-
-Require one `FooStore` and a matching `FooExt` with one mutable accessor `fn foo(&mut self) -> FooStore<…>`. The **entire accessor path** must mirror the store's feature directories. Strip `src/` and `/store.rs`, then turn each remaining directory into one method call, in order. Use the directory spelling exactly; do not infer plurals.
-
-| Store definition | Required access path |
+| Query result | SQLx macro |
 | --- | --- |
-| `src/account/store.rs` | `tx.account()` |
+| No columns, such as a delete without `RETURNING` | `query_file_scalar!` with `.execute(...)` |
+| One column, such as a list of IDs | `query_file_scalar!` |
+| Several columns, or a named struct with one field | `query_file_as!` |
+
+For example, this statement doesn’t need a wrapper type:
+
+```rust
+sqlx::query_file_scalar!("src/notes/sql/delete.sql", id)
+    .execute(self.0.as_mut())
+    .await?;
+```
+
+For `query_file_as!`, define the result struct in **this feature’s** `model/mod.rs`. Imports, aliases, and re-exports are fine. A struct defined in `store.rs`, `http/model.rs`, or another feature isn’t. If several queries use types from an old `notes/model.rs`, you’ll get one finding at that file. Move it to `notes/model/mod.rs`.
+
+For `query_file_scalar!`, foli-lint uses the code SQLx generates to tell whether the result has zero or one column. Calling `.execute()` alone doesn’t prove that. Remove old `allow` or `expect` attributes for `foli::store_query_model`. They can’t override the check.
+
+## Follow the feature path
+
+A reviewer should be able to find a query by reading the call. Start at `src/` and turn each feature directory into a method with exactly the same spelling.
+
+| Store | Call |
+| --- | --- |
+| `src/notes/store.rs` | `tx.notes()` |
+| `src/notes/revisions/store.rs` | `tx.notes().revisions()` |
 | `src/account/deletion/store.rs` | `tx.account().deletion()` |
-| `src/organization/membership/store.rs` | `tx.organization().membership()` |
 | `src/rate_limit/store.rs` | `tx.rate_limit()` |
 
-For example, `DeletionExt` should expose `deletion()` on the account handle, not directly on the transaction. The workflow would read:
+For `notes/revisions`, expose `RevisionsExt::revisions` on the notes handle, not directly on the transaction. A local variable is fine:
 
 ```rust
-let mut tx = self.sessions.pool.begin().await?;
-let deadline = tx.account().deletion().request(owner, &self.sessions.lifetimes, self.recovery_days).await?;
-tx.commit().await?;
+let mut notes = tx.notes();
+let revisions = notes.revisions();
 ```
 
-```text
-error[foli::store_accessor]: `tx.deletion()` skips the `account` feature
-  = note: `DeletionStore` is defined in src/account/deletion/store.rs
-  = help: expose `deletion()` on the account handle and use `tx.account().deletion()`
-```
+A parent with no queries of its own can provide a handle just to group its children. Preserve any transaction restrictions through that handle. Adding a shortcut like `tx.revisions()` still breaks `foli::store_accessor` even if the full path works too.
 
-Check resolved receiver and return types at each step, not the variable name `tx` or the text of a call chain. Accept `let mut account = tx.account(); account.deletion()` and ignore unrelated methods with the same names. Reject shortcuts even if a correct path also exists. Child implementation files such as `account/passkey/store/sign_in.rs` add no accessor segments.
+## When the store grows
 
-Accept default trait methods and explicit implementations. The two `AccountExt` implementations above count as one accessor. Preserve the underlying handle's capabilities through each parent: a transaction-only child must not become available through a plain connection. A parent without its own persistence operations can provide a namespace handle instead of a store.
+Keep one store and one matching extension trait per feature. You can split methods across [implementation files](structure.md#split-a-file-or-add-a-subfeature) without adding more accessors. A proof type that only the store can construct can live beside it.
 
-Allow connection-only, transaction-only and dual accessors. Choose the narrowest API that preserves the operation's guarantees. `ChallengeExt` deliberately exposes only a transaction accessor even though its store borrows a connection. Do not infer the allowed callers from the field type.
+`foli::store_method` warns about async methods without `&mut self` and visible free functions that run queries. Put those operations on the store. Private helpers and conversions can stay separate.
 
-## Proposed warnings
-
-### `foli::store_method`
-
-Flag async operations on the store that do not take `&mut self`, and visible free functions that execute persistence queries. Suggest moving the operation onto the store. Allow specialized implementations for different handles, private helpers, proof methods and conversions.
-
-## Review guidance, not automatic failures
-
-- If a lock must survive a statement, can the operation be called without a transaction? Check the actual call path: a `PgConnection` borrow may come from a transaction.
-- Does the operation use other features' stores rather than querying their tables? Are audit writes and recorded rejections part of the same transaction?
-- Are proof constructors restricted to the verifying module? Do revision-guarded edits distinguish `Conflict` from `NotFound`?
-- Keep HTTP response construction and mail publication outside stores. Persisting a mail job in the transaction is not publishing it.
-- When reading scalar results, preserve the distinction between no row and a nullable value.
-
-## Acceptance cases
-
-| Example | Expected result |
-| --- | --- |
-| `AccountStore` above, one accessor implemented for both handles | Pass |
-| `tx.account().deletion()` or `account.deletion()` on a bound account handle | Pass |
-| `tx.deletion()` or `tx.organization().deletion()` returning the account deletion store | `store_accessor`: expected `tx.account().deletion()` |
-| `query_file_as!` targeting a store-local struct | `store_query_model` |
-| `query_file_as!` targeting a one-field struct from the feature's `model/mod.rs` | Pass |
-| Multiple `query_file_as!` projections from this feature's `model.rs` | One `store_query_model` at `model.rs` |
-| Zero- or one-column `query_file_scalar!` in the feature's `sql/` | Pass without an exception |
-| Obsolete `store_query_model` allow on a scalar query | Remove the exception |
-| Zero-output `query_file!` or inline `query_scalar!` | `store_query_file` |
-| Unproven scalar output or multiple result columns | Reject via `store_query_model` or SQLx compilation error |
-| `PasswordStore<'a, C>(&'a mut C)` with handle-specific methods | Pass |
-| Transaction-only `ChallengeExt` and a separate proof struct | Pass |
-| A second store for an entity within the same feature | `store_accessor`: use the existing store or split out a subfeature |
-| Store holds a pool or a settings field | `store_borrowed_db` |
-| Child module opens a transaction | `store_transaction_boundary` |
-| Child module runs a query from a sibling feature's `sql/` | `store_query_file` |
-| Async store operation takes `&self` | `store_method` |
+In review, check what the types can’t tell you. Is a missing row different from a row containing `NULL`? Should a stale revision return a conflict rather than “not found”? If a write queues an email, save the job in the transaction and let a separate worker send it.

@@ -1,123 +1,127 @@
 # Rule coverage
 
-Each of the 58 rules belongs to one group. The three `structure` rules are source errors; the other 55 are compiler lints, **deny** by default unless marked **warn**. Every run checks all groups; use a typed group’s name in lint attributes, e.g. `allow(foli::pedantic)`. A row describes what the implementation recognizes, not every case in the policy. See [aggregates](index.md#configure-your-application) and [exception syntax](architecture.md#stable-rust-and-exceptions).
+Find the `foli::` name from your diagnostic below. **Select the rule to see how to fix it.** The tables describe what the linter can detect and where you still need a test or a code review.
 
-Typed checks see compiled code one crate at a time. They rely on specific framework definitions, expansion shapes and recoverable source spans. Compiler or macro errors can prevent them from running. They do not execute SQL, assemble the application, inspect a generated API document or exercise requests.
+The 58 rules fall into five groups. The three source checks report errors. The 55 compiler lints default to `deny` except for the four marked **Warn**. You can refer to a compiler group such as `foli::pedantic` in a [guarded lint attribute](architecture.md#stable-rust-and-exceptions). The `structure` group isn’t a compiler lint group.
 
-## [Structure](structure.md) and [workflows](workflow.md) — source
+The [compiler checks](architecture.md#what-each-pass-sees) see one crate at a time. If compilation fails, fix the Rust errors and rerun the command. For state checks, [list your application state types](index.md#configure-your-application) first.
 
-These checks read authored files under `src/`, including inactive declarations, without expanding macros or `include!`.
+## Structure and workflows
 
-| Rule | Group | Scope and limits |
+These checks read the files in `src/`, including code behind disabled `cfg` flags. They don’t expand macros or `include!`.
+
+| Rule | Group | What it checks |
 | --- | --- | --- |
-| `foli::project_structure` | `structure` | Checks entry points, recursive roles, split modules, SQL paths, ownership in both directions and layout exceptions. Either HTTP operation file requires its partner; no endpoint inference. Rejects symlinks and path redirects except recognized private test links. |
-| `foli::multiple_workflows` | `structure` | Reports each authored struct after the first in a `workflow.rs`, including nested, local and inactive declarations. Cannot be suppressed. Obsolete `struct_in_workflow` markers are unused exceptions. |
-| `foli::missing_workflow` | `structure` | Reports a `workflow.rs` with no authored struct. A reasoned omission belongs on the owning external `mod workflow;` and becomes stale when any struct is present. |
+| [`foli::project_structure`](structure.md) | `structure` | Checks entry points, feature layouts, split modules, SQL paths, exceptions, and the links between files and module declarations. Requires handlers and routers in pairs. Rejects symlinks and most path redirects. |
+| [`foli::multiple_workflows`](workflow.md#one-struct-per-workflow) | `structure` | Reports each struct after the first in `workflow.rs`, including local and nested declarations. You can’t suppress this check. Old `struct_in_workflow` markers are unused exceptions. |
+| [`foli::missing_workflow`](workflow.md#when-theres-no-workflow-struct) | `structure` | Reports a `workflow.rs` without a struct. Checks the exception on the parent’s `mod workflow;` and reports it once the file has a struct. |
 
-## [Stores](store.md)
+## Stores
 
-| Rule | Group | Scope and limits |
+| Rule | Group | What it checks |
 | --- | --- | --- |
-| `foli::store_borrowed_db` | `architecture` | Checks for one private mutable borrow using known SQLx handles, bounds, accessor returns and forwarding. Wrappers and associated types can defeat inference. |
-| `foli::store_accessor` | `architecture` | Checks matching store/extension types and mutable accessors along the feature path, including namespace parents and shortcuts. Does not prove generic capability preservation or transaction-only intent. |
-| `foli::store_transaction_boundary` | `architecture` | Flags resolved SQLx acquisition, begin, commit and rollback calls, including qualified calls. Does not follow wrappers or function pointers. |
-| `foli::store_query_file` | `architecture` | Checks recognized SQLx macros and literal paths against the feature’s `sql/`; flags direct query functions and string execution. Cannot trace dynamic SQL or recover every macro site. |
-| `foli::store_query_model` | `pedantic` | Resolves `query_file_as!` mapper structs to the owning `model/mod.rs` when available. Reports misplaced same-feature `model.rs` projections once per feature. Accepts `query_file_scalar!` only when the resolved SQLx expansion proves zero or one output column. Rejects explicit `allow` and `expect` overrides. No independent metadata or row-count check. |
-| `foli::store_method` | `architecture` | **Warn.** Checks async inherent store methods for `&mut self` and visible free functions for direct query construction or execution. Does not follow helpers. |
+| [`foli::store_borrowed_db`](store.md#borrow-the-callers-connection) | `architecture` | Looks for one private mutable borrow. Recognizes SQLx handles, trait bounds, accessor returns, and some forwarding. Wrappers and associated types can hide the handle. |
+| [`foli::store_accessor`](store.md#follow-the-feature-path) | `architecture` | Checks the store, extension trait, and mutable accessors against the feature path. Catches shortcuts. Doesn’t prove that a child operation is available only in a transaction. |
+| [`foli::store_transaction_boundary`](store.md#borrow-the-callers-connection) | `architecture` | Flags direct SQLx calls to acquire, begin, commit, or roll back, including qualified calls. Doesn’t follow wrappers or function pointers. |
+| [`foli::store_query_file`](store.md#put-the-query-in-a-file) | `architecture` | Checks recognized SQLx macros and literal paths against the feature’s `sql/`. Flags direct query functions and string execution. Can’t trace dynamic SQL or recover every macro call. |
+| [`foli::store_query_model`](store.md#choose-the-result-type) | `pedantic` | Checks `query_file_as!` result types against the feature’s `model/mod.rs`. Reports a legacy `model.rs` once per feature. Requires SQLx to establish zero or one output column for `query_file_scalar!`. Rejects explicit `allow` and `expect`. |
+| [`foli::store_method`](store.md#when-the-store-grows) | `architecture` | **Warn.** Checks async methods on the store for `&mut self`. Flags visible free functions that build or execute queries directly. Doesn’t follow helpers. |
 
-## [Domain models](model.md)
+For scalar queries, the driver recognizes the constructors SQLx 0.9 generates: `query_with_result` for no output columns and `query_scalar_with_result` for one. It doesn’t count rows or read database metadata independently.
 
-Projection checks relate SQLx rows to known JSON success types of async handlers, including some containers and local envelopes. Matching a type does not establish that a specific query feeds a route.
+## Domain models
 
-| Rule | Group | Scope and limits |
+The driver looks for SQLx result types that also appear in JSON successes from async handlers, including some collections and local wrappers. A shared type doesn’t prove that a particular query supplies a particular endpoint.
+
+| Rule | Group | What it checks |
 | --- | --- | --- |
-| `foli::model_serde_implementation` | `architecture` | Checks handwritten `Serialize`/`Deserialize` placement in `model/serde.rs` and local callbacks identifiable from derive spans, not helper chains. |
-| `foli::model_sqlx_implementation` | `architecture` | Checks handwritten `Type`, `Encode`, `Decode` and `FromRow` placement in `model/sqlx.rs`, not arbitrary helpers. |
-| `foli::model_utoipa_implementation` | `architecture` | Checks `ToSchema`/`PartialSchema` placement in `model/utoipa.rs`; `schema_with` detection depends on surviving callback spans. |
-| `foli::split_query_response_model` | `pedantic` | Flags complete field copies from one row binding into a response literal, including known timestamp conversions. Misses destructuring and multistep mappings; generic instances share type identity. |
-| `foli::model_explicit_projection` | `pedantic` | Scans available SQL literals for output wildcards on shared projections, including `RETURNING` and expanded file queries. Not a full SQL parser; no dynamic SQL. |
-| `foli::model_hidden_fields` | `pedantic` | Flags Serde `skip`/`skip_serializing` on shared rows. Custom or opaque response shapes can hide sharing. |
-| `foli::model_database_access` | `architecture` | Recognizes SQLx handles, executors, queries and known store accesses. Generic capabilities and wrappers can escape. |
-| `foli::model_orchestration` | `architecture` | Flags workflow-module types and calls, async handler references, HTTP payloads and common HTTP interfaces. Uses module ownership, not indirect call tracing. |
-| `foli::model_clock` | `architecture` | Flags direct `now` calls on `SystemTime`, Jiff and selected Chrono clocks, not clock wrappers. |
-| `foli::model_async` | `pedantic` | **Warn.** Checks async functions, methods, local trait signatures and blocks; excludes external trait signatures. |
-| `foli::model_free_function` | `pedantic` | **Warn.** Checks declared visibility beyond the enclosing model, including restricted visibility. Does not follow re-exports. |
+| [`foli::model_serde_implementation`](model.md#handwritten-trait-implementations) | `architecture` | Checks handwritten `Serialize` and `Deserialize` implementations in `model/serde.rs`. Finds local callbacks when the derive preserves their source locations, but not chains of helpers. |
+| [`foli::model_sqlx_implementation`](model.md#handwritten-trait-implementations) | `architecture` | Checks handwritten `Type`, `Encode`, `Decode`, and `FromRow` implementations in `model/sqlx.rs`, not arbitrary helpers. |
+| [`foli::model_utoipa_implementation`](model.md#handwritten-trait-implementations) | `architecture` | Checks `ToSchema` and `PartialSchema` implementations in `model/utoipa.rs`. Detecting `schema_with` depends on the source locations the macro preserves. |
+| [`foli::split_query_response_model`](model.md#return-the-row-you-selected) | `pedantic` | Finds a response literal that copies every field from one row variable, including some timestamp conversions. Misses destructuring and multistep mappings. Doesn’t distinguish generic instances. |
+| [`foli::model_explicit_projection`](model.md#select-only-public-fields) | `pedantic` | Looks for output wildcards in SQL for shared rows, including `RETURNING` and expanded file queries. Doesn’t fully parse SQL or inspect dynamic statements. |
+| [`foli::model_hidden_fields`](model.md#select-only-public-fields) | `pedantic` | Flags Serde `skip` and `skip_serializing` on shared rows. Custom response types can hide that a row is shared. |
+| [`foli::model_database_access`](model.md#write-methods-you-can-test-with-ordinary-values) | `architecture` | Recognizes SQLx handles, executors, queries, and known store calls. Can miss access through generic types or wrappers. |
+| [`foli::model_orchestration`](model.md#write-methods-you-can-test-with-ordinary-values) | `architecture` | Flags types and calls from workflow modules, references to async handlers, HTTP payloads, and common HTTP interfaces. Doesn’t trace indirect calls. |
+| [`foli::model_clock`](model.md#write-methods-you-can-test-with-ordinary-values) | `architecture` | Finds direct `now` calls on `SystemTime`, Jiff, and selected Chrono clocks. Doesn’t follow clock wrappers. |
+| [`foli::model_async`](model.md#write-methods-you-can-test-with-ordinary-values) | `pedantic` | **Warn.** Checks async functions, methods, local trait signatures, and blocks. Excludes signatures required by external traits. |
+| [`foli::model_free_function`](model.md#write-methods-you-can-test-with-ordinary-values) | `pedantic` | **Warn.** Checks whether a function’s declared visibility extends beyond the model module. Doesn’t follow re-exports. |
 
-## [Errors and problems](error.md)
+## Errors and problems
 
-| Rule | Group | Scope and limits |
+| Rule | Group | What it checks |
 | --- | --- | --- |
-| `foli::domain_error_location` | `architecture` | Uses resolved `Error` implementations, including derives, to check declarations and handwritten conversions. Checks HTTP dependencies in domain error modules, not every domain file. |
-| `foli::http_error_location` | `architecture` | Checks recognized `sebs_problem::ProblemType` enums and conversions against the destination feature’s `http/error.rs`. |
-| `foli::problem_internal_variant` | `correctness` | With `anyhow` conversion or payload evidence, checks for one internal unit variant and a numeric 5xx status. Symbolic statuses rely on derive validation. |
-| `foli::problem_cause` | `correctness` | Flags bare internal variants in explicit cause matches and direct formatting of private errors into public setters. Does not track intermediate values or prove redaction. |
-| `foli::inline_problem_mapping` | `correctness` | Checks direct workflow result matches and `map_err` closure matches in async handlers returning the same problem contract. Misses stored results and longer chains. |
-| `foli::problem_catch_all` | `correctness` | Flags wildcards and unguarded catch-all bindings in recognized local exhaustive error mappings, excluding whole-error forwarding. No general pattern analysis. |
+| [`foli::domain_error_location`](error.md#describe-the-failure-in-the-domain) | `architecture` | Uses `Error` implementations, including derives, to locate error declarations and handwritten conversions. Checks for HTTP dependencies in domain error modules, not every domain file. |
+| [`foli::http_error_location`](error.md#choose-a-public-response-for-each-failure) | `architecture` | Looks for `sebs_problem::ProblemType` enums and conversions in the destination feature’s `http/error.rs`. |
+| [`foli::problem_internal_variant`](error.md#keep-private-causes-private) | `correctness` | When a conversion or payload uses `anyhow`, checks for one internal unit variant with a numeric 5xx status. Relies on the derive to validate symbolic statuses. |
+| [`foli::problem_cause`](error.md#keep-private-causes-private) | `correctness` | Flags matches that discard a private cause and code that directly formats errors into public fields. Doesn’t track intermediate values or prove that text is safe to disclose. |
+| [`foli::inline_problem_mapping`](error.md#propagate-errors-from-the-handler) | `correctness` | Finds direct matches on workflow results and matches inside `map_err` in async handlers returning the same problem type. Can miss saved results and longer call chains. |
+| [`foli::problem_catch_all`](error.md#choose-a-public-response-for-each-failure) | `correctness` | Flags wildcards and unguarded catch-all bindings in mappings from local exhaustive error enums. Allows forwarding the whole error. Doesn’t analyze every pattern. |
 
-## [Handlers](http/handler.md)
+## Handlers
 
-Operation checks recognize local functions through resolved Axum method registrations or Utoipa path expansions. Closures, function pointers, indirect registration and cross-crate endpoints can escape. State extraction has a different scope.
+The driver recognizes local operations through Axum method registration or Utoipa path macros. It can miss closures, function pointers, indirect registrations, and endpoints in other crates. The state check also covers helpers.
 
-| Rule | Group | Scope and limits |
+| Rule | Group | What it checks |
 | --- | --- | --- |
-| `foli::handler_location` | `architecture` | Checks the defining `http::handler` module and registering feature when known. Does not assume every infrastructure route is a feature operation. |
-| `foli::http_persistence` | `architecture` | Checks feature HTTP parameters and direct SQLx and local store calls, including helpers. Limited for generic bounds, indirect calls and other databases. |
-| `foli::handler_state` | `architecture` | Checks all free functions directly in modules ending in `http::handler`, even helpers. Matches Axum `State<T>` with an immediate configured aggregate through aliases, not nested types or returns. |
-| `foli::handler_workflow_construction` | `architecture` | Resolves the sole compiled, non-generated struct per `workflow.rs` and checks HTTP construction via literals, constructors, inherent builders and common conversions. Skips ambiguous files; misses arbitrary factories and async builders. |
-| `foli::handler_json` | `openapi` | Checks `sebs_utoipa_axum::response::Json`, visible `Json` spelling and body-last placement, including rate-limit wrappers. Only known body consumers are recognized. |
-| `foli::handler_result` | `openapi` | Unwraps async outputs and aliases; rejects opaque, raw response, status and nonempty tuple successes or `Result` errors other than `sebs_problem::Problem`. Does not establish success traits. |
+| [`foli::handler_location`](http/handler.md) | `architecture` | Checks that an operation lives in `http::handler` and, when known, belongs to the feature that registers it. Doesn’t treat every infrastructure route as a feature operation. |
+| [`foli::http_persistence`](http/handler.md#keep-database-work-out-of-http) | `architecture` | Checks HTTP parameters, direct SQLx calls, and local store calls, including in helpers. Can miss generic bounds, indirect calls, and other database APIs. |
+| [`foli::handler_state`](http/handler.md#extract-the-workflow) | `architecture` | Checks free functions directly in `http::handler` modules for `State<T>` where `T` is a configured aggregate. Resolves aliases but doesn’t inspect nested types or return values. |
+| [`foli::handler_workflow_construction`](http/handler.md#extract-the-workflow) | `architecture` | Identifies the single compiled, non-generated struct in `workflow.rs`. Flags literals, constructors, inherent builders, and common conversions in HTTP code. Skips ambiguous files and can miss factories or async builders. |
+| [`foli::handler_json`](http/handler.md#read-the-body-last) | `openapi` | Checks the JSON wrapper, the visible name `Json`, and the position of known body extractors, including rate-limit wrappers. |
+| [`foli::handler_result`](http/handler.md#name-the-response) | `openapi` | Resolves aliases and async results. Flags opaque successes, raw responses, statuses, nonempty tuples, and errors other than `sebs_problem::Problem`. Doesn’t check success traits. |
 
-## [Extractors](http/extractor.md)
+## Extractors
 
-| Rule | Group | Scope and limits |
+| Rule | Group | What it checks |
 | --- | --- | --- |
-| `foli::extractor_location` | `architecture` | Checks handwritten feature extraction, optional extraction, admission policy and extractor description implementations in `http/extractor.rs`, not shared adapters. |
-| `foli::extractor_contract` | `openapi` | Asks rustc whether operation arguments implement the local `open_api::Extractor` when present. Does not verify described metadata or security. |
-| `foli::extractor_state` | `architecture` | Flags feature extraction implementations specialized to configured aggregates, including aliases. Other concrete state is not banned. |
-| `foli::extractor_rejection` | `correctness` | Checks associated `Rejection` for raw response, status and string types, not `Denial` or documentation of named rejections. |
-| `foli::manual_admission` | `architecture` | Flags direct rate-limit `Policy::admit` calls in operations, including qualified syntax. Does not follow helpers. |
+| [`foli::extractor_location`](http/extractor.md#where-to-put-the-code) | `architecture` | Checks handwritten extraction, optional extraction, admission policies, and extractor descriptions in `http/extractor.rs`. Excludes shared adapters. |
+| [`foli::extractor_contract`](http/extractor.md#describe-the-argument-the-handler-receives) | `openapi` | If the app defines `open_api::Extractor`, asks rustc whether each operation argument implements it. Doesn’t verify the metadata or security requirements it describes. |
+| [`foli::extractor_state`](http/extractor.md#ask-for-one-dependency) | `architecture` | Flags implementations tied to a configured aggregate, including aliases. Doesn’t ban every concrete state type. |
+| [`foli::extractor_rejection`](http/extractor.md#explain-a-rejection) | `correctness` | Flags a raw response, status, or string as `Rejection`. Doesn’t check policy `Denial` types or the documentation for named rejections. |
+| [`foli::manual_admission`](http/extractor.md#apply-a-rate-limit-before-the-handler) | `architecture` | Finds direct rate-limit `Policy::admit` calls in operations, including qualified calls. Doesn’t follow helpers. |
 
-## [HTTP models](http/model.md)
+## HTTP models
 
-| Rule | Group | Scope and limits |
+| Rule | Group | What it checks |
 | --- | --- | --- |
-| `foli::http_model_location` | `architecture` | Checks local HTTP types reached through operation payloads and standard parameters. Does not assign ownership to foreign types or domain projections. |
-| `foli::http_typed_input` | `openapi` | Flags JSON `Value`, common query maps and path tuples with multiple elements. Checks `DeserializeOwned` and `ToSchema` or `IntoParams` when resolvable, not custom descriptions. |
-| `foli::http_typed_output` | `openapi` | Finds JSON `Value` through known wrappers, containers, fields and simple `IntoResponse` tails. Misses custom serialization and complex control flow. |
-| `foli::http_write_only_input` | `correctness` | Checks explicit `Password` format, `write_only` and visible derived serialization paths. No credential registry or general leak analysis. |
-| `foli::http_unknown_fields` | `correctness` | Checks reached local JSON request objects and tagged enums for `deny_unknown_fields`; checks type-level exception scope, reason and use. Cannot establish behavior with flattening or custom deserialization. |
-| `foli::http_untagged_outcome` | `correctness` | Flags competing object variants in untagged responses, including simple local struct newtypes. Does not infer protocol intent or test clients. |
+| [`foli::http_model_location`](http/model.md) | `architecture` | Checks local HTTP types used in payloads and standard parameters. Excludes external types and domain projections. |
+| [`foli::http_typed_input`](http/model.md#define-the-request) | `openapi` | Flags JSON `Value`, common query maps, and multi-element path tuples. Checks `DeserializeOwned`, `ToSchema`, or `IntoParams` where possible, not custom descriptions. |
+| [`foli::http_typed_output`](http/model.md#show-clients-what-comes-back) | `openapi` | Finds JSON `Value` in known wrappers, containers, fields, and simple return expressions in `IntoResponse`. Can miss custom serialization and complex branches. |
+| [`foli::http_write_only_input`](http/model.md#mark-input-only-credentials) | `correctness` | Checks explicit `Password` format, `write_only`, and some derived serialization paths. Doesn’t detect every credential or leak. |
+| [`foli::http_unknown_fields`](http/model.md#define-the-request) | `correctness` | Checks local JSON request objects and tagged enums for `deny_unknown_fields`. Validates the scope, reason, and use of exceptions. Can’t verify flattening or custom deserialization. |
+| [`foli::http_untagged_outcome`](http/model.md#show-clients-what-comes-back) | `correctness` | Finds competing object variants in untagged responses, including some variants wrapping a local struct. Doesn’t infer protocol requirements or test clients. |
 
-## [Routers](http/router.md)
+## Routers
 
-Router, response and OpenAPI checks rely on recognizable Utoipa 6 path and utoipa-axum 0.3 `routes!` expansions. **Registered** means a matching call was found, not that the server mounts it.
+Router, response, and OpenAPI checks recognize patterns in code generated by Utoipa 6 and utoipa-axum 0.3. **Registered** means the driver found a registration, not that the running app serves the route.
 
-| Rule | Group | Scope and limits |
+| Rule | Group | What it checks |
 | --- | --- | --- |
-| `foli::router_registration` | `openapi` | Checks feature ownership, shared `open_api::route` identity and `OpenApiRouter` return type. Catches direct `routes!` and simple raw Axum bypasses, not adapter internals or arbitrary services. |
-| `foli::router_composition` | `openapi` | Flags early splits, `into_openapi` and standard Axum conversions in non-root routers outside test builds. Does not trace custom conversions. |
-| `foli::router_coverage` | `correctness` | Finds unregistered annotated handlers and conflicts across known merges and nests, normalizing captures. Follows literal prefixes, immutable locals and simple tail calls, not dynamic or conditional assembly. |
-| `foli::router_state_binding` | `architecture` | Checks non-root router `with_state` calls for configured aggregates. Does not classify root-only middleware. |
+| [`foli::router_registration`](http/router.md#register-an-operation) | `openapi` | Checks the registering feature, shared `open_api::route` macro, and `OpenApiRouter` return type. Finds direct `routes!` and simple Axum bypasses, not arbitrary adapters or services. |
+| [`foli::router_composition`](http/router.md#merge-routes-before-splitting-them) | `openapi` | Flags early splits, `into_openapi`, and standard Axum conversions in non-root routers outside test builds. Doesn’t trace custom conversions. |
+| [`foli::router_coverage`](http/router.md#find-a-missing-or-duplicate-route) | `correctness` | Finds unregistered annotated handlers and conflicts across merges and nests. Accounts for capture names, literal prefixes, immutable locals, and simple return expressions. Can miss conditional or dynamic assembly. |
+| [`foli::router_state_binding`](http/router.md#bind-shared-state-at-the-root) | `architecture` | Checks `with_state` calls outside the root router for configured aggregates. Doesn’t classify middleware. |
 
-## [Responses](http/response.md)
+## Responses
 
-| Rule | Group | Scope and limits |
+| Rule | Group | What it checks |
 | --- | --- | --- |
-| `foli::response_location` | `architecture` | Checks registered local successes and implementations in `http/response.rs`, plus direct handler cookie, redirect and header construction. Does not follow arbitrary helpers. |
-| `foli::response_contract` | `openapi` | Checks registered local success types for `IntoResponse` and `IntoResponses` via rustc, including derives. Trait availability does not imply matching behavior. |
-| `foli::response_typed_status` | `pedantic` | Checks selected raw 200/201/202/204 conversions and adjacent fresh status overrides in response implementations for known body shapes, not arbitrary builders. |
-| `foli::response_typed_cookie` | `architecture` | With `foli_axum_cookie` present, detects direct `Set-Cookie` writes via headers, builders and tuple arrays. Dynamic keys may escape. |
-| `foli::response_status_mismatch` | `correctness` | Compares inferred success statuses from known tail branches and local delegates with direct delegates, closed map extensions or literal maps. Skips dynamic declarations. |
-| `foli::response_redeclared_contract` | `pedantic` | Only recognizes an inferred 204 paired with the literal 204 map using `Response::new("No Content")`. Matching status alone is insufficient. |
+| [`foli::response_location`](http/response.md#when-a-status-and-body-arent-enough) | `architecture` | Checks where local success types and their implementations live. Finds direct cookie, redirect, and header construction in handlers but doesn’t follow arbitrary helpers. |
+| [`foli::response_contract`](http/response.md#when-a-status-and-body-arent-enough) | `openapi` | Asks rustc whether local success types implement `IntoResponse` and `IntoResponses`, including derives. Doesn’t prove they agree. |
+| [`foli::response_typed_status`](http/response.md#choose-a-status-that-fits-the-body) | `pedantic` | Flags some raw 200, 201, 202, and 204 conversions and immediate status overrides in response implementations. Doesn’t recognize every builder or body type. |
+| [`foli::response_typed_cookie`](http/response.md#set-and-clear-cookies) | `architecture` | With `foli_axum_cookie` present, finds direct `Set-Cookie` writes in headers, builders, and tuple arrays. Can miss dynamic header names. |
+| [`foli::response_status_mismatch`](http/response.md#document-every-success-status) | `correctness` | Compares statuses from known return branches and local delegates with delegated descriptions or statically known maps. Skips dynamic declarations. |
+| [`foli::response_redeclared_contract`](http/response.md#reuse-an-existing-description) | `pedantic` | Recognizes only a 204 response paired with a literal 204 map built using `Response::new("No Content")`. A matching status alone isn’t enough. |
 
-## [OpenAPI](open-api.md)
+## OpenAPI
 
-| Rule | Group | Scope and limits |
+| Rule | Group | What it checks |
 | --- | --- | --- |
-| `foli::openapi_inferred_contract` | `openapi` | Reads direct top-level body, response, security, tag, example and prose overrides from the resolved path attribute, not generated builder defaults. |
-| `foli::openapi_parameter_source` | `openapi` | Compares `IntoParams` calls with typed `Path`/`Query`; finds missing local, repeated and some unrelated or extractor-supplied parameters. Limited for inline lists and wire renames. |
-| `foli::openapi_operation_docs` | `pedantic` | Requires a summary and description separated by a blank line in registered operation docs. Does not judge prose. |
-| `foli::openapi_operation_patch` | `openapi` | Finds direct operation edits after literal path lookups or a same-binding literal operation-ID guard. Does not track arbitrary aliases or iterators. |
-| `foli::openapi_field_docs` | `pedantic` | **Warn.** Names the reachable member and an exposing operation. Follows known wrappers, arrays, flattened fields and response delegates. Recursive generics and custom serialization or schema hooks still need review. |
+| [`foli::openapi_inferred_contract`](open-api.md#where-to-fix-missing-information) | `openapi` | Finds explicit body, response, security, tag, example, or prose overrides in the path attribute. Ignores generated defaults. |
+| [`foli::openapi_parameter_source`](open-api.md#path-and-query-parameters) | `openapi` | Compares `IntoParams` calls with typed `Path` and `Query` arguments. Finds missing, repeated, and some unrelated or extractor-supplied parameters. Can miss inline lists and renames. |
+| [`foli::openapi_operation_docs`](open-api.md#write-for-the-caller) | `pedantic` | Requires a summary and description separated by a blank line on registered operations. Doesn’t judge the writing. |
+| [`foli::openapi_operation_patch`](open-api.md#dont-patch-individual-operations) | `openapi` | Finds direct edits after a literal path lookup or a literal operation ID check on the same variable. Doesn’t follow arbitrary aliases or iterators. |
+| [`foli::openapi_field_docs`](open-api.md#document-fields-and-variants) | `pedantic` | **Warn.** Names the undocumented member and an operation that exposes it. Follows known wrappers, arrays, flattened fields, and response delegates. Review recursive generics, custom serialization, and schema overrides separately. |
 
-Use application tests for [assembled routes](http/router.md#assembly-checks), [security and rejections](http/extractor.md#contract-tests-and-acceptance-cases), [wire responses](http/response.md#contract-tests-and-acceptance-cases) and [generated OpenAPI](open-api.md#generated-contract-checks).
+Use application tests for [assembled routes](http/router.md#assembly-checks), [security and rejections](http/extractor.md#test-what-clients-see), [responses](http/response.md#test-each-branch), and [generated OpenAPI](open-api.md#generated-contract-checks).

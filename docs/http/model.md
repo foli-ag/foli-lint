@@ -1,22 +1,52 @@
-# `http/model.rs` — proposed rules
+# HTTP models
 
-Use this file for request bodies, path and query parameters, and response shapes specific to the HTTP contract. A database-backed resource shared by SQLx and Utoipa belongs in [`model/mod.rs`](../model.md). A [response wrapper](response.md) owns status, headers and cookies.
+Use `http/model.rs` for the data specific to an endpoint: request bodies, path and query parameters, and any response shape you need only for HTTP.
 
-Determine input and output roles from registered [handler signatures](handler.md), following aliases, wrappers and nested payloads. For example, `RateLimited<Json<SignIn>, SignInLimit>` exposes `SignIn` as input. A `Serialize` derive alone does not make a type a public response: a handler can serialize a typed request for a protocol library.
+For example, a client can send the text of a new note but can’t choose the ID. That makes `CreateNote` a request type. The saved [`Note`](../model.md) already contains everything you want to send back, so there’s no need for a second response struct.
 
-## Deny
+## Define the request
 
-### `foli::http_model_location`
+```rust
+// src/notes/http/model.rs
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateNote {
+    /// Text to save. Include at least one non-whitespace character.
+    pub(super) text: String,
+}
+```
 
-Define feature-owned HTTP payloads and parameters in `http/model.rs`, not inline in a handler or router. Permit shared inputs from another feature (such as `RedeemEmail`), protocol types supplied by libraries and private serialization types used only inside a response wrapper. Do not infer ownership from a type name or a `ToSchema` derive.
+Use a named type when you know the shape of the input. `Json<serde_json::Value>` tells a caller very little about what to send. A typed request can still contain an extensible field when a protocol calls for one.
 
-Do not make an HTTP copy of a model just to satisfy this rule. The [shared projection rule](../model.md#folisplit_query_response_model) owns duplicate detection.
+By default, put `#[serde(deny_unknown_fields)]` on JSON objects your app accepts. That includes empty objects such as `Logout {}` and tagged request enums. If a client sends `{"text":"buy milk","id":42}`, the extra field should cause a rejection instead of quietly disappearing.
 
-### `foli::http_typed_input`
+This check follows request types through wrappers like `RateLimited<Json<CreateNote>, CreateLimit>`. You don’t need to add the attribute to a type used only in responses.
 
-Use a named, typed contract at the HTTP boundary. Reject an unstructured `Json<serde_json::Value>` request, a catch-all query map or a positional tuple for a multi-field path when the operation has a known shape. Accept typed protocol payloads with nested extensible fields. A workflow may receive a protocol conversion after typed extraction.
+### Open objects
 
-Use deserializable body types with a schema, and named parameter types with `IntoParams` or an equivalent custom extractor description. Check resolved capabilities, not a required spelling of the derives.
+Some protocols allow senders to add fields you don’t recognize. If that’s intentional, put an exception directly above the request type:
+
+```rust
+#[cfg_attr(
+    foli_lint,
+    allow(
+        foli::http_unknown_fields,
+        reason = "Accept additional WebAuthn fields supplied by the browser"
+    )
+)]
+#[derive(Deserialize, ToSchema)]
+pub(super) struct PasskeyCredential {
+    /// Credential identifier supplied by the browser.
+    pub id: String,
+    // Other fields required by the protocol.
+}
+```
+
+[Declare the guard for stable Rust](../architecture.md#stable-rust-and-exceptions). Each open type needs its own nonblank reason. File-wide, module-wide, and unused exceptions are errors. If you flatten a map or write a custom deserializer, test how it handles an extra field before deciding whether to close the object.
+
+## Name path and query parameters
+
+For ordinary `Path<T>` and `Query<T>` arguments, derive `Deserialize` and `IntoParams` and [reference the type in `params(...)`](../open-api.md#path-and-query-parameters). A custom extractor can describe parameters itself.
 
 ```rust
 #[derive(Deserialize, IntoParams)]
@@ -27,25 +57,11 @@ pub(super) struct PasskeyPath {
 }
 ```
 
-A string on the wire does not require a `String` in Rust. Reuse typed IDs and validated values where available.
+A string on the wire can still be a typed ID in Rust. Prefer named fields to a positional tuple for several path variables or a catch-all query map. For a partial update, use `Option<bool>` when omission and explicit `false` mean different things. Document how the endpoint treats `null` too.
 
-### `foli::http_typed_output`
+## Mark input-only credentials
 
-Reject an opaque `serde_json::Value` as the resource returned by a JSON operation, including inside `Result`, `Created`, `Accepted`, collections or a custom success wrapper. Point to the response type and suggest the existing shared model when the query already produces the resource. Do not require a separate DTO just to wrap a list.
-
-```rust
-// Reject: the client cannot determine the shape of an item.
-Result<Json<Vec<serde_json::Value>>, Problem<ReadError>>
-
-// Pass: one type describes both the query result and the response item.
-Result<Json<Vec<AccountSummary>>, Problem<ReadError>>
-```
-
-Allow a typed response to contain an explicitly described, extensible protocol field, such as a passkey's `public_key`. Do not flag intermediate JSON values that never reach the response.
-
-### `foli::http_write_only_input`
-
-Require `#[schema(write_only)]` or an equivalent schema declaration for input fields identified by an application-configured credential type or an explicit `format = Password`. Do not guess from field names or infer that every secret is input-only. For example, a provisioning URI intentionally issued during setup is an output.
+A one-time code is a string because a leading zero matters. Clients should send it but never receive it back.
 
 ```rust
 #[derive(Deserialize, ToSchema)]
@@ -57,36 +73,28 @@ pub(super) struct TotpCode {
 }
 ```
 
-Reject a known input-only field on a response path when its serialization is established. `write_only` describes the contract; it does not prevent serialization. If custom serialization makes this uncertain, verify the actual response instead of reporting a proven leak.
+`foli::http_write_only_input` recognizes an explicit `Password` format. It doesn’t guess from field names. A provisioning URI that the server deliberately issues during setup is an output, for instance.
 
-### `foli::http_unknown_fields`
+**`write_only` doesn’t stop serialization.** Check that OpenAPI marks the field `writeOnly` and that the actual response omits it. Test invalid codes separately; a schema pattern doesn’t enforce runtime validation.
 
-Require `#[serde(deny_unknown_fields)]` on application-defined JSON request objects, including empty objects such as `Logout {}` and tagged requests such as `RedeemEmail`. A misspelled `recovery` field on an `UpdateEmail` request must not be silently ignored. Report each type once, even when several handlers reuse it. Exclude response-only types and externally defined types.
+## Show clients what comes back
 
-When a protocol requires an open object, require an explicit exception on that type. For example, annotate `PasskeyCredential` and `PasskeyAssertion` individually rather than changing the WebAuthn wire contract:
+Return a named resource even inside a collection or [custom response](response.md). For example, `Json<Vec<Note>>` describes each item; `Json<Vec<serde_json::Value>>` doesn’t. An intermediate JSON value that never reaches the client is a different matter.
+
+If a response has several possible object shapes, give callers a field they can use to tell them apart:
 
 ```rust
-#[allow(
-    foli::http_unknown_fields,
-    reason = "Accept additional WebAuthn fields supplied by the browser"
-)]
+#[derive(Serialize, ToSchema)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(super) enum TotpProgress {
+    /// Setup is complete. Sign in again to continue.
+    SignIn,
+    /// Confirm the new code or cancel setup before the deadline.
+    VerifyOrCancel {
+        /// Time after which the pending setup expires.
+        expires_at: String,
+    },
+}
 ```
 
-Reject file-level, module-level, blank and unused exceptions. Do not automatically add `deny_unknown_fields` to flattened maps or custom deserializers. Check their runtime behavior and document intentionally open inputs with the same type-level exception.
-
-### `foli::http_untagged_outcome`
-
-Reject `#[serde(untagged)]` on application-defined response enums with competing object shapes. Require an explicit discriminator such as `#[serde(tag = "action", rename_all = "snake_case")]` so clients can distinguish variants without guessing from field presence. Do not require tags on simple string enums or rewrite a protocol-defined representation.
-
-For example, `TotpProgress` has two valid states: `{"action":"sign_in"}` and `{"action":"verify_or_cancel","expires_at":"…"}`. Only the second carries a deadline. Verify that generated clients can narrow on `action`. A struct with several optional fields is not by itself evidence of mutually exclusive states.
-
-## Review and acceptance cases
-
-- **Pass:** a partial update uses `Option<bool>` to distinguish omission from explicit `false`. Document how the endpoint handles null.
-- **Pass:** a typed WebAuthn input has a reasoned exception on its declaration.
-- **Reject:** `UpdateEmail` omits `deny_unknown_fields`, or a module-wide exception covers all passkey inputs.
-- **Reject:** `TotpProgress` uses `#[serde(untagged)]` instead of its `action` discriminator.
-- **Pass:** password status combines enrollment, freshness and policy. This is not a copy of a query result.
-- **Reject:** a handler declares a local request struct or copies every field of a database projection into a response DTO.
-- **Reject:** a field with `format = Password` lacks a write-only declaration, or a response serializes a known input-only credential.
-- **Contract test:** check that `UpdatePassword.password` is `writeOnly` in OpenAPI and that the actual password status response omits it. Test invalid input separately; a schema pattern is not runtime validation.
+A client can now check `action`. Only `"verify_or_cancel"` carries an `expires_at` field. With `#[serde(untagged)]`, the client would have to guess which object it received. Simple string enums don’t need an extra discriminator.

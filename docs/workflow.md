@@ -1,39 +1,61 @@
 # Workflows
 
-The sole authored struct in a feature’s `workflow.rs` is its workflow. No marker, naming convention, particular fields or visibility are required.
+If creating a note also writes an audit entry, should the note survive if the audit write fails? The workflow is where you make that decision.
+
+Put the use case in `workflow.rs`. Check that the caller can still perform the action, call the [stores](store.md), and decide what to commit. That way an HTTP request and a CLI command can use the same operation.
+
+## Commit related changes together
+
+Once you’ve validated the text, a database-backed version of the [notes API](anatomy.md) could save a note and record its creation like this:
 
 ```rust
-// account/deletion/workflow.rs
-pub(crate) struct Deletions {
-    pub sessions: Sessions,
-    pub recovery_days: NonZeroU32,
+pub async fn create(&self, text: &str) -> sqlx::Result<Note> {
+    let mut tx = self.pool.begin().await?;
+    let note = tx.notes().insert(text).await?;
+    tx.audit().note_created(note.id).await?;
+    tx.commit().await?;
+    Ok(note)
 }
 ```
 
-Remove old `allow(foli::struct_in_workflow, ...)` markers, including their `cfg_attr` wrapper if it would otherwise be empty. The source checker reports them as unused exceptions. They cannot select one struct over another.
+Both stores borrow the same transaction. If the audit write fails, the workflow returns before it commits. If the commit itself fails, `?` propagates the failure instead of telling the client the note was saved.
 
-A feature without use cases need not have a `workflow.rs` at all. The following source rules apply when the file exists, even if it is inactive or undeclared.
+Sometimes a rejection **must** leave a record. If a failed sign-in counts toward an attempt limit, commit the attempt before returning the rejection. Test that case separately.
 
-## `foli::multiple_workflows`
+## One struct per workflow
 
-Keep only the workflow struct in the file. Move domain models to `model/mod.rs` and give a distinct workflow its own subfeature. Each additional struct is an error with a note pointing to the first declaration. This rule cannot be suppressed.
-
-Count all authored structs, including nested and function-local declarations and mutually exclusive cfg branches. The source checker does not expand macros. The [HTTP construction check](http/handler.md#folihandler_workflow_construction) uses the resolved definition of the sole compiled, non-generated struct in that file, including through aliases and re-exports.
-
-## `foli::missing_workflow`
-
-A `workflow.rs` with no struct is an error, even if it contains other items. If the file deliberately omits the workflow, document why on the owning external module declaration in its parent:
+Define one struct in `workflow.rs`. It holds whatever the use case needs, for example:
 
 ```rust
-// account/deletion/mod.rs
+// src/notes/workflow.rs
+#[derive(Clone)]
+pub(crate) struct NotesWorkflow {
+    pool: PgPool,
+}
+```
+
+There’s no required name, visibility, field list, or marker. Construct the workflow in `src/state.rs` and [give it to the handler through `FromRef`](http/handler.md#extract-the-workflow).
+
+If you see `foli::multiple_workflows`, move value types to [`model/mod.rs`](model.md). If the second struct represents a different workflow, give it a [subfeature](structure.md#split-a-file-or-add-a-subfeature).
+
+The source check counts every struct you write in the file, including local and nested structs and those in mutually exclusive `cfg` branches. It doesn’t expand macros. You can’t suppress extra structs or select one with the old `foli::struct_in_workflow` marker. Remove that marker and any empty `cfg_attr` wrapper.
+
+## When there’s no workflow struct
+
+If the feature has no use cases, leave out `workflow.rs`. A file with functions but no struct triggers `foli::missing_workflow`, even if you haven’t declared the module yet.
+
+If the file deliberately adds methods to another workflow, explain that on the parent’s `mod workflow;` declaration:
+
+```rust
+// src/notes/revisions/mod.rs
 #[cfg_attr(
     foli_lint,
     allow(
         foli::missing_workflow,
-        reason = "This module extends the parent feature's workflow"
+        reason = "Revision history adds methods to the parent NotesWorkflow"
     )
 )]
 mod workflow;
 ```
 
-Use [the stable Rust guard](architecture.md#stable-rust-and-exceptions) for normal builds. The source checker also understands a direct `allow`. End the list with one nonblank reason string literal. An `expect`, an inner attribute, a redirected or inline module, or an exception elsewhere cannot authorize the omission. Duplicate exceptions are errors. Remove the exception as soon as the file declares a struct.
+[Declare the guard for stable Rust](architecture.md#stable-rust-and-exceptions). The source checker also understands a direct `allow`. Use one nonblank reason string at the end of the list. An `expect`, an inner attribute, or an exception on an inline or redirected module won’t work. Duplicate exceptions are errors. Remove the exception as soon as the file defines its own struct.

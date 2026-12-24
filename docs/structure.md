@@ -1,114 +1,100 @@
-# Project structure — proposed rule
+# Project structure
 
-## `foli::project_structure` — deny
+Start with a directory for the feature you’re adding. A notes feature goes in `src/notes/`. Declare `mod notes;` in the crate root and put the feature’s module declarations and re-exports in `src/notes/mod.rs`.
 
-A developer should be able to predict where a file lives from its responsibility. Check the filesystem, not just compiled modules: a forgotten `helpers.rs` should fail even if nothing imports it. Enforce one layout per role. **Optional means the file may be absent, not that it may be renamed.**
-
-Start with `src/` in application crates selected by the project. Do not apply the Axum layout to every library in the workspace. Tests outside `src/`, migrations, generated build output and local state have separate owners.
+Create only the files you need. The [notes API](anatomy.md) has no `store.rs` because it keeps its notes in memory. An audit log might need a store but no HTTP endpoints.
 
 ## Application root
 
+The root connects features to each other and starts the application.
+
 ```text
 src/
-├── lib.rs              # Application composition
-├── main.rs             # Binary entry point
-├── config.rs
-├── diagnostics.rs
-├── open_api.rs
-├── router.rs           # Assemble feature routers and shared layers
-├── state.rs
-└── <feature>/          # Repeat for each feature
+├── lib.rs           Declare features and expose the application
+├── main.rs          Start the server
+├── config.rs        Read configuration
+├── diagnostics.rs   Set up logging and tracing
+├── state.rs         Build the dependencies shared by requests
+├── router.rs        Merge feature routers and supply shared state
+├── open_api.rs      Define route! and the API sections
+└── notes/           One directory per feature
 ```
 
-Only require the configured crate entry points. Other root files are optional. Register project-specific infrastructure and assets in the project's lint configuration, not as universal feature names. For example, `src/scalar.html` admits one asset, `src/browser/*.rs` admits Rust files directly under `browser/`, and `src/rabbitmq/` admits the entire adapter tree.
+You don’t need both `lib.rs` and `main.rs`. The entry points depend on the targets in `Cargo.toml`. If you choose a nonstandard path, you may also need a [layout exception](#layout-exceptions).
 
 ## Feature and subfeature layout
 
+Use this as a map, not a list of files to create:
+
 ```text
-<feature>/
-├── mod.rs              # Required module entry point
-├── workflow.rs         # Use cases
-├── workflow/           # Optional implementation split; requires workflow.rs
+notes/
+├── mod.rs           Declare modules and re-export public items
+├── workflow.rs      Coordinate a use case
+├── workflow/
 │   └── <topic>.rs
-├── store.rs            # Persistence interface
-├── store/              # Optional implementation split; requires store.rs
+├── store.rs         Run database operations
+├── store/
 │   └── <topic>.rs
 ├── sql/
 │   └── <query>.sql
 ├── model/
-│   ├── mod.rs          # Types, derives and domain methods
-│   ├── serde.rs
-│   ├── sqlx.rs
-│   └── utoipa.rs
-├── error.rs            # Domain failures
-├── lifecycle.rs        # State transitions
-├── proof.rs            # Domain proofs
-├── cli.rs              # Feature commands
-├── router.rs           # Compose subfeature routers only
+│   ├── mod.rs       Define domain types and methods
+│   ├── serde.rs     Write custom serialization
+│   ├── sqlx.rs      Map database types
+│   └── utoipa.rs    Describe custom schemas
+├── error.rs         Describe domain failures
+├── lifecycle.rs     Define state transitions
+├── proof.rs         Represent checks that have already passed
+├── cli.rs           Run the feature from the command line
+├── router.rs        Merge subfeature routers
 ├── http/
 │   ├── mod.rs
-│   ├── router.rs       # Register this feature's operations
-│   ├── handler.rs
-│   ├── extractor.rs
-│   ├── model.rs        # HTTP-specific payloads and parameters
-│   ├── response.rs
-│   └── error.rs        # HTTP problems
-└── <subfeature>/       # Repeat the same feature layout recursively
+│   ├── router.rs     Register this feature’s endpoints
+│   ├── handler.rs    Call workflows and return responses
+│   ├── extractor.rs  Read and check request inputs
+│   ├── model.rs      Define HTTP payloads and parameters
+│   ├── response.rs   Set headers, cookies, or redirects
+│   └── error.rs      Explain failures to clients
+└── revisions/        A subfeature with the same layout
 ```
 
-- Create only the roles the feature needs. `audit/` can have a store without a workflow; a feature with no HTTP operations needs no router. Do not generate empty files to satisfy the lint.
-- A feature or subfeature is a declared, snake_case directory with `mod.rs` and at least one feature role or subfeature. A loose `account/deletion.rs` is not a subfeature. Reserve the role names above; never reinterpret an invalid `http/`, `model/`, `sql/`, `store/` or `workflow/` subtree as a feature.
-- Treat `http/` and `model/` as closed directories. Require `mod.rs` when present. A feature with local HTTP operations needs both `http/handler.rs` and `http/router.rs`. A parent `router.rs` is not a substitute. See [router registration](http/router.md).
-- `workflow/` and `store/` contain one level of snake_case Rust files declared by the corresponding sibling `workflow.rs` or `store.rs`. They are not subfeatures. For example, `account/passkey/store/sign_in.rs` adds no segment to the [store accessor](store.md). Reject `store/mod.rs` and `workflow/mod.rs`.
-- `sql/` contains only snake_case `.sql` files, directly under the feature. A split store still uses the feature's `sql/`, never `store/sql/`.
-- Check module declarations in both directions. Report a source file with no owning module declaration, and a declaration resolving outside its role. Account for conditional declarations; a disabled feature is not an orphan. Allow `#[cfg(test)]` links to `test/private/`, not production `#[path]` redirects that bypass the layout.
+Each feature needs `mod.rs` and at least one of the roles above or a subfeature. Use `snake_case` for directory names. Names like `store`, `model`, and `http` have specific meanings, so you can’t reuse them as feature names.
 
-## Exceptions and diagnostics
+Both `model/` and `http/` need their own `mod.rs` and accept only the files shown. If you add `http/handler.rs`, add `http/router.rs` too, and vice versa. A feature’s top-level `router.rs` merges subfeatures; it can’t register the feature’s own operations in place of `http/router.rs`.
 
-Configure exceptions by exact file, glob or directory. Each entry requires a nonblank reason. Paths are relative to the project root and use `/` as the separator.
+## Split a file or add a subfeature?
+
+**Split a file** when the same [workflow](workflow.md) or [store](store.md) is getting long. For example, move listing queries into `notes/store/list.rs` and declare `mod list;` in `notes/store.rs`. The caller still uses `tx.notes()`.
+
+Keep the main `store.rs` or `workflow.rs` alongside the directory. Use one level of `snake_case.rs` files inside it, without a second `mod.rs`. Keep queries in `notes/sql/`, one `snake_case.sql` file per query, even when the Rust code lives in `notes/store/`.
+
+**Add a subfeature** when part of the feature needs its own workflow or store. For revision history, create `notes/revisions/mod.rs` and declare `mod revisions;` in `notes/mod.rs`. A revision store now has its own path: `tx.notes().revisions()`.
+
+## When a file looks right but still fails
+
+`foli::project_structure` reads your app’s entire `src/` tree. A forgotten `helpers.rs` can fail the check even if Rust never opens it. The check also works in reverse: every external module declaration must point to a file in the right place.
+
+After a move, update the parent’s `mod` declarations and remove the old files. Conditional declarations count even when their features are disabled. Keep symlinks and special files out of `src/`. Production `#[path]` redirects aren’t a way around the layout; the checker recognizes specific `#[cfg(test)]` links into `test/private/`.
+
+## Layout exceptions
+
+For an asset or adapter that doesn’t fit this layout, add an entry to `foli-lint.toml` beside your app’s `Cargo.toml`. Pick the narrowest path that covers it and explain why it belongs there.
 
 ```toml
 [[structure.exceptions]]
 path = "src/challenge/mailer.rs"
-reason = "Dedicated delivery adapter for email challenges"
-
-[[structure.exceptions]]
-path = "src/account/*/cleanup.rs"
-reason = "Account subfeatures own their cleanup jobs"
-
-[[structure.exceptions]]
-path = "src/rabbitmq/"
-reason = "Broker infrastructure follows its own module layout"
+reason = "The challenge feature sends email through a dedicated delivery adapter."
 ```
 
-| Pattern | Scope |
+Paths start with `src/` and use `/` as the separator.
+
+| Pattern | What it covers |
 | --- | --- |
-| `src/challenge/mailer.rs` | Only this file, not `src/session/mailer.rs` |
-| `src/browser/*.rs` | Direct Rust files, not `src/browser/nested/cookie.rs` |
+| `src/scalar.html` | One file |
+| `src/browser/*.rs` | Rust files directly inside `browser/` |
 | `src/account/*/cleanup.rs` | Exactly one directory between `account/` and `cleanup.rs` |
-| `src/account/**/cleanup.rs` | Zero or more directories, including `src/account/cleanup.rs` itself |
-| `src/rabbitmq/` | The directory and all descendants, not `src/rabbitmq_extra/` |
+| `src/account/**/cleanup.rs` | Any number of directories, including zero |
+| `src/rabbitmq/` | That directory and everything below it |
 | `src/**/adapters/` | Every `adapters/` subtree under `src/` |
 
-A single `*` never crosses a separator. A standalone `**` matches zero or more path segments. A trailing `/` makes the match recursive for the entire directory. File patterns permit traversal to matching files without exempting their siblings.
-
-Exceptions relax only the layout check. Continue checking module ownership and content rules inside matching directories. Keep exceptions in project configuration, not source annotations. Reject stale entries that no longer excuse any layout violation.
-
-Report the first invalid path segment once, not every file beneath a misplaced directory. Suggest the canonical destination when known. Do not move files automatically.
-
-```text
-error[foli::project_structure]: unexpected file `src/account/email/handler.rs`
-  = help: Move the handler to `src/account/email/http/handler.rs`.
-  = help: Declare `mod handler;` in `src/account/email/http/mod.rs`.
-```
-
-| Path | Expected result |
-| --- | --- |
-| `src/account/deletion/model/mod.rs` | Pass: domain types |
-| `src/account/deletion/http/model.rs` | Pass: HTTP payloads |
-| `src/account/deletion/model.rs` | Reject: use `model/mod.rs` |
-| `src/account/passkey/workflow/sign_in.rs` | Pass when declared by `workflow.rs` |
-| `src/account/passkey/http/handlers.rs` | Reject: use `http/handler.rs` |
-| `src/account/passkey/http/helpers.rs` | Reject: no such HTTP role |
-| `src/account/email/store/sql/list.sql` | Reject: use `src/account/email/sql/list.sql` |
-| `src/account/email/service.rs` | Reject: put use cases in `workflow.rs` or introduce a subfeature |
+An exception for a file doesn’t cover its neighbors. Module declarations, workflow rules, and compiler checks still apply. Remove the entry when the path no longer needs it. A blank reason or an unused exception is an error.

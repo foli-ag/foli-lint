@@ -1,27 +1,24 @@
 [project]
 site_name = "foli-lint"
 site_url = "https://foli-ag.github.io/foli-lint/"
-site_description = "One command that keeps an Axum application's structure predictable"
+site_description = "Check an Axum app’s layout, database access, HTTP handlers, and OpenAPI descriptions with cargo foli-lint."
 repo_url = "https://github.com/foli-ag/foli-lint"
 repo_name = "foli-ag/foli-lint"
 extra_css = ["assets/extra.css"]
 nav = [
   { "Get started" = "index.md" },
-  { "Anatomy of an Axum app" = "anatomy.md" },
-  { "Built for LLMs" = "llms.md" },
-  { "Structure" = [
+  { "Follow a request" = "anatomy.md" },
+  { "Application" = [
     { "Project structure" = "structure.md" },
     { "Workflows" = "workflow.md" },
-  ] },
-  { "Domain" = [
-    { "Models" = "model.md" },
+    { "Domain models" = "model.md" },
     { "Stores" = "store.md" },
     { "Errors" = "error.md" },
   ] },
   { "HTTP" = [
     { "Handlers" = "http/handler.md" },
     { "Extractors" = "http/extractor.md" },
-    { "Models" = "http/model.md" },
+    { "HTTP models" = "http/model.md" },
     { "Responses" = "http/response.md" },
     { "Routers" = "http/router.md" },
     { "OpenAPI" = "open-api.md" },
@@ -29,7 +26,8 @@ nav = [
   { "Reference" = [
     { "Rule coverage" = "coverage.md" },
     { "How it runs" = "architecture.md" },
-    { "CI" = "ci.md" },
+    { "Coding agents" = "llms.md" },
+    { "Continuous integration" = "ci.md" },
   ] },
 ]
 

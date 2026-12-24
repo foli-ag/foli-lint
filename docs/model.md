@@ -1,98 +1,61 @@
-# `model/mod.rs` — proposed rules
+# Domain models
 
-Define the feature's domain types, SQL projections, constants and domain methods in `model/mod.rs`. Keep the feature root `mod.rs` for composition and re-exports. Omit `model/` entirely if the feature has no models.
+A note has an ID and some text. The client supplies only the text. That’s a good reason to have two types: a [`CreateNote` request](http/model.md) and a `Note` in `model/mod.rs`.
 
-```text
-account/
-├── mod.rs
-└── model/
-    ├── mod.rs      # Types, derives, attributes and domain methods
-    ├── serde.rs    # Handwritten serialization and deserialization
-    ├── sqlx.rs     # Handwritten database type mappings
-    └── utoipa.rs   # Handwritten schema definitions
-```
+Now suppose you replace the in-memory list with PostgreSQL. Do you need a third type just to read a note from a row? Usually not.
 
-Declare only the child modules needed with private `mod` declarations in `model/mod.rs`. A feature using only derives needs just `model/mod.rs`. The child modules implement behavior for the same types; they do not declare parallel models.
+## Return the row you selected
 
-Scope: production code in the feature’s `model/` directory. The shared-model rules also check how stores and HTTP adapters use those types. A shared projection is a SQLx query result type serialized as an HTTP resource, including an item inside a collection or response envelope. Derives alone do not establish that a type is shared. Keep HTTP-specific inputs and transport wrappers in `http/model.rs`, not copies of query results. The [store rules](store.md#folistore_query_model) check the target of `query_file_as!` at the query site.
+If the query already produces the resource a client should see, use **one type** for the SQLx result, the JSON response, and the OpenAPI schema.
 
-## Proposed errors
-
-### Handwritten framework implementations
-
-Keep derives and their attributes (`#[serde(...)]`, `#[sqlx(...)]`, `#[schema(...)]`) on the model. Put handwritten implementations and framework-specific helpers in the matching child module.
-
-| Rule (deny) | Examples | Required file |
-| --- | --- | --- |
-| `foli::model_serde_implementation` | `Serialize`, `Deserialize`, custom field serializers | `model/serde.rs` |
-| `foli::model_sqlx_implementation` | `Type`, `Encode`, `Decode`, `FromRow` | `model/sqlx.rs` |
-| `foli::model_utoipa_implementation` | `ToSchema`, `PartialSchema`, custom schema builders | `model/utoipa.rs` |
-
-Resolve the trait or attribute callback and the model it belongs to, including through aliases. Ignore generated implementations. Point to misplaced handwritten code and suggest moving it, not the model, to the required file. For example, keep `Address` and its `FromStr` validation in `model/mod.rs`; put its custom `Deserialize` implementation in `model/serde.rs` and delegate parsing to `FromStr`. SQL queries still belong in the store.
-
-### `foli::split_query_response_model`
-
-When a query supplies an API resource, use **one Rust type** in the feature's `model/mod.rs` for the SQLx projection, serialized response and Utoipa schema. Shape the result in SQL with explicit columns, aliases, casts or aggregation. Do not introduce a database row type and a parallel API type just to rename, reorder or copy fields.
+For example, the database might call the note text `body`. Rename the column in the query:
 
 ```sql
--- sql/list.sql
-SELECT display_name AS name, sign_in_enabled
-FROM accounts
-WHERE organization_id = $1
+-- src/notes/sql/list.sql
+SELECT id, body AS text
+FROM notes
+ORDER BY id
 ```
 
+For a PostgreSQL `BIGINT` ID, the model looks like this:
+
 ```rust
-// model/mod.rs
+// src/notes/model/mod.rs
 #[derive(::serde::Serialize, ::utoipa::ToSchema)]
-pub(crate) struct AccountSummary {
-    pub name: String,
-    pub sign_in_enabled: bool,
+pub(crate) struct Note {
+    /// Server-assigned identifier for this note.
+    pub id: i64,
+    /// Original text, including any surrounding whitespace.
+    pub text: String,
 }
 ```
 
-The store uses `query_file_as!(AccountSummary, ...)`, the handler returns `Json<Vec<AccountSummary>>` and OpenAPI describes the same `AccountSummary`. A pagination envelope may add a cursor, but its items are still `AccountSummary`.
+The [store](store.md#folistore_query_model) uses `query_file_as!(Note, ...)`. The handler returns `Json<Vec<Note>>`. If you add pagination, wrap those same notes with a cursor. You don’t need a `NoteRow` and a `NoteResponse` with a conversion between them.
 
-**Diagnostic:** Trace resolved `From` and `Into` implementations, struct literals and iterator mappings through collections and nested response wrappers. When the conversion only copies, renames or reorders fields, point to both declarations and suggest SQL aliases and a shared type. Treat known lossless timestamp conversions as copies. Similar names, matching fields or an opaque `.into()` call alone are not evidence of duplication.
+`foli::split_query_response_model` looks for conversions that only copy, rename, or reorder fields. A response that combines data with an authorization decision is different. For example, the workflow might decide whether the caller can edit a note. Keep that decision in Rust.
 
-**Boundary:** Internal queries, such as a password verifier lookup, do not need `Serialize` or `ToSchema`. Never expose an internal row to eliminate a mapping. Select only the fields the caller may see. Keep authorization and business decisions in Rust; a response computed from those decisions is not a duplicate SQL projection.
+## Select only public fields
 
-### `foli::model_explicit_projection` — deny
+List the output columns in `SELECT` and `RETURNING`. With `SELECT *` or `RETURNING notes.*`, a future migration could change the result of a query you never edited. Name the final columns in every branch of a `UNION`, too.
 
-Require the SQL that produces a shared projection to name its output columns. Reject `SELECT *`, `SELECT a.*`, `RETURNING *` and qualified equivalents in the final result. Point to the wildcard and suggest listing the public fields so that adding a database column cannot silently change the projection.
+A wildcard inside an intermediate query is different. Here the final result still names exactly what leaves the database:
 
 ```sql
--- Rejected: the final result expands every column.
-SELECT a.* FROM accounts AS a;
-
--- Allowed: only the named fields reach the response.
-WITH active AS (SELECT * FROM accounts WHERE enabled)
-SELECT display_name AS name, sign_in_enabled FROM active;
+WITH active AS (SELECT * FROM notes WHERE archived_at IS NULL)
+SELECT id, body AS text FROM active;
 ```
 
-Inspect SQL result expressions, not raw asterisks. Intermediate CTEs, `count(*)` and multiplication are not output wildcards. For a `UNION`, check every branch supplying the final result.
+`count(*)` and multiplication don’t expand the output columns either.
 
-### `foli::model_hidden_fields` — deny
+If `foli::model_hidden_fields` flags `#[serde(skip)]` or `#[serde(skip_serializing)]`, **remove the private column from the public query**. Removing the attribute instead could expose the value. Keep credentials, revision counters, and other private data in an internal result type. Internal types don’t need `Serialize` or `ToSchema`.
 
-Reject fields unconditionally excluded from serialization with `#[serde(skip)]` or `#[serde(skip_serializing)]` on a shared projection. Report the field and the query that selects it. Suggest omitting the column from the public projection, **not** deleting the attribute and exposing the field.
+Conditional omission, such as `skip_serializing_if = "Option::is_none"`, is fine when the field is public whenever it has a value.
 
-If a store needs a revision or a credential for an internal decision, keep it in an internal type. This rule does not apply to internal-only models, `skip_deserializing` or conditional omission such as `skip_serializing_if = "Option::is_none"`.
+## Write methods you can test with ordinary values
 
-### `foli::model_database_access`
-
-Reject SQL queries, database handles and calls to store accessors or persistence methods. Move the query to `store.rs` and pass the resulting values to the model. Allow SQLx data types and derives such as `sqlx::types::Json`, `jiff_sqlx::Timestamp` and `sqlx::Type`.
-
-Resolve the referenced item, not just its module. For example, the challenge model may re-export `VerifiedEmail` from `store.rs` because only the verifier should construct that proof.
-
-### `foli::model_orchestration`
-
-Reject workflow instances, workflow calls and direct use of HTTP handlers, extractors, response types or feature `http` DTOs. Move coordination to `workflow.rs` and HTTP mapping to `http/`. Do not infer the layer from a name like `Request`, `Transaction` or `Status`. Serde and `utoipa::ToSchema` derives alone do not make a domain type an HTTP DTO.
-
-### `foli::model_clock`
-
-Reject direct wall-clock reads such as `Timestamp::now()` and `SystemTime::now()`. The caller decides when to sample time and passes the instant into the rule. For example, a store may need to acquire a lock before reading the clock.
+A session can tell you whether it was active at a given instant. It doesn’t need to read the clock:
 
 ```rust
-// session/model/mod.rs
 impl Personal {
     pub(super) fn active_at(&self, now: Timestamp) -> bool {
         self.authenticated_at() <= now && now < self.idle_until && now < self.expires_at
@@ -100,47 +63,25 @@ impl Personal {
 }
 ```
 
-## Proposed warnings
+Now you can test the exact instant a session expires. The caller can also choose when to read the clock, for example after it acquires a lock.
 
-### `foli::model_async`
+Pass data into the model. Let a [store](store.md) fetch it and a [workflow](workflow.md) coordinate the operation. SQLx value types and derives are fine here. Connections, queries, workflow calls, and HTTP types belong elsewhere.
 
-Flag handwritten `async fn` and async blocks. If a method loads data, send that work to the store. If it coordinates operations, move it to the workflow. Do not flag generated implementations or signatures required by an external trait. Async syntax is a review signal, not proof of I/O.
+Two warnings are worth a second look:
 
-### `foli::model_free_function`
+- **`foli::model_async`**: if a method needs `await`, is it fetching data or coordinating work? Move that part out. A signature imposed by an external trait is different.
+- **`foli::model_free_function`**: if other modules call `active_version(&account)`, consider `account.active_version()`. Private helpers can stay. A rule about transitions between several states might fit better in `lifecycle.rs`.
 
-Flag free functions visible outside the module. Prefer `Account::active_version(&self)` over `active_version(&Account)` and `Address::from_str` over a standalone parser. Allow private helpers and framework callbacks visible only within `model/`. If a rule governs a lifecycle rather than one value, consider `lifecycle.rs` instead of inventing a utility struct.
+Keep fields private when constructing the value requires a check. A model can accept a `VerifiedEmail` without being able to create one. Leave that constructor in the module that verified the address.
 
-## Review guidance
+## Handwritten trait implementations
 
-- Keep fields private when construction guarantees an invariant. Do not require private fields on every SQL row projection.
-- Keep a proof's constructor in the module that verifies it. A model may consume a proof without being able to mint one.
-- Prefer typed identifiers for entities. A raw UUID can also represent a revision, so do not forbid UUIDs by type alone.
+Keep derives and attributes on the types in `model/mod.rs`. If that’s all you need, stop there. For handwritten implementations, declare a private child module and move the implementation, not the type.
 
-## Acceptance cases
-
-| Example | Expected result |
+| What you’re writing | File |
 | --- | --- |
-| Derives and attributes in `model/mod.rs`, no child files | Pass |
-| `Address` in `model/mod.rs` and its custom `Deserialize` in `model/serde.rs` | Pass |
-| Manual `Serialize` in `model/mod.rs` | `model_serde_implementation` |
-| Manual `Decode` in `store.rs` for a model | `model_sqlx_implementation` |
-| Manual `PartialSchema` in `model/mod.rs` | `model_utoipa_implementation` |
-| SQLx and Utoipa use the same `AccountSummary` inside a page | Pass |
-| `AccountRow` copied into `AccountResponse` solely to rename fields | `split_query_response_model` |
-| An iterator maps rows into response copies with only a known lossless timestamp conversion | `split_query_response_model` |
-| Password status combines enrollment, authentication freshness and policy | Pass |
-| Shared projection from `SELECT a.*` or `RETURNING *` | `model_explicit_projection` |
-| Intermediate `RETURNING *` in a CTE with explicit final columns | Pass |
-| Shared projection with `#[serde(skip)] revision: i64` | `model_hidden_fields` |
-| Shared optional field omitted only when `None` | Pass |
-| An internal credential lookup without serialization or schema derives | Pass |
-| `Account`, `AccountVersion` and their methods in one file | Pass |
-| A row with `sqlx::types::Json` and a SQLx timestamp | Pass |
-| A model accepts a `VerifiedEmail` proof | Pass |
-| A model accepts `&mut PgConnection` or calls `tx.account()` | `model_database_access` |
-| A domain enum derives `Serialize` and `ToSchema` | Pass |
-| A model implements Axum `IntoResponse` or calls a workflow | `model_orchestration` |
-| `active_at(now)` reads its argument | Pass |
-| `active()` calls `Timestamp::now()` | `model_clock` |
-| An inherent async constructor | `model_async` |
-| `pub(crate) fn active_version(account: &Account)` | `model_free_function` |
+| `Serialize`, `Deserialize`, or a custom field serializer | `model/serde.rs` |
+| SQLx `Type`, `Encode`, `Decode`, or `FromRow` | `model/sqlx.rs` |
+| Utoipa `ToSchema`, `PartialSchema`, or a custom schema builder | `model/utoipa.rs` |
+
+For example, keep `Address` and its `FromStr` validation together in `model/mod.rs`. Declare `mod serde;` there and have `Deserialize` in `model/serde.rs` call that parser. An address then follows the same rules whether it came from JSON or the command line.

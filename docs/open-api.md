@@ -1,74 +1,69 @@
-# OpenAPI — proposed rules
+# OpenAPI
 
-Write each fact once. The operation's doc comment describes behavior; the Rust signature supplies the contract; the [router](http/router.md) selects the navigation section. The shared `open_api.rs` adapter combines them. These checks target projects using the Foli Utoipa integration.
+When a 403 is missing from the generated documentation, start with the code that can return it. If an extractor rejects the request before the handler runs, fix the extractor’s description. Adding a 403 to the handler would leave every other endpoint using that extractor with the same bug.
+
+These conventions apply to apps that use Utoipa with the shared `route!` macro in `src/open_api.rs`.
+
+## Write for the caller
+
+Give each registered handler a short summary, a blank line, and a description. Use the description to answer a question a caller is likely to have:
 
 ```rust
 /// Revoke another session
 ///
-/// Use a session ID from the active session list. A **404** also covers the
-/// current session; use sign-out to end that session.
+/// Use an ID from the active session list. A 404 can also mean you supplied
+/// the current session’s ID. To end that session, sign out instead.
 #[utoipa::path(delete, path = "/auth/sessions/{id}", params(Target))]
 ```
 
-## Deny
+The summary says what the operation does. The description explains a surprising result and what to do next. `foli::openapi_operation_docs` checks that both parts exist. It can’t tell whether the prose helps.
 
-### `foli::openapi_inferred_contract`
+## Where to fix missing information
 
-Keep HTTP method, path and necessary wire mappings, including typed `params(Target)` or `params(CallbackPath, Callback)`. Reject manually supplied request bodies, response lists, security, tags, examples, summaries or descriptions in `#[utoipa::path]`. Inspect the attribute itself, not the generated code. Do not forbid schema or parameter annotations on types.
+Keep the method, path, and necessary parameter mappings in `#[utoipa::path]`. Don’t repeat request bodies, responses, security requirements, tags, examples, or prose there.
 
-| Missing information | Fix the owner |
+| What’s missing or wrong? | Where to look |
 | --- | --- |
-| JSON request body | [Handler signature](http/handler.md) or wrapper integration |
-| Parameters, cookies or typed rejection | [Extractor description](http/extractor.md) |
-| Success status or representation | [Response type](http/response.md) |
-| Error status or problem variant | [HTTP problem](error.md) |
-| Navigation label | Typed `Section` selected at registration |
-| Property name, format or constraints | [HTTP model](http/model.md) or [shared model](model.md) |
+| Request body | [Handler argument](http/handler.md#read-the-body-last) or its wrapper |
+| Path or query parameter | [Parameter type or custom extractor](#path-and-query-parameters) |
+| Required cookie, sign-in, or extractor failure | [Extractor description](http/extractor.md#describe-the-argument-the-handler-receives) |
+| Success status, body, or headers | [Response type](http/response.md) |
+| Error status or public problem | [HTTP problem](error.md#choose-a-public-response-for-each-failure) |
+| Navigation section | [`route!` registration](http/router.md#register-an-operation) |
+| Field name, format, or constraint | [HTTP model](http/model.md) or [domain model](model.md) |
 
-### `foli::openapi_parameter_source`
+## Path and query parameters
 
-Give each path or query parameter one owner. For ordinary `Path<T>` and `Query<Q>` arguments, reference their parameter types in `params(...)`. Reject a repeated type, an unrelated parameter type or a handwritten field list duplicating a typed declaration. Resolve aliases; compare types, not local binding names. Do not infer query parameters from the JSON body.
+Describe each parameter once. For ordinary `Path<CallbackPath>` and `Query<Callback>` arguments, write `params(CallbackPath, Callback)`. Reference the types rather than listing their fields again.
 
-- **Pass:** the federation callback takes `Path<CallbackPath>` and `Query<Callback>` and declares `params(CallbackPath, Callback)`.
-- **Pass:** `EmailQuery` supplies parameters through `Extractor::describe`, so the handler omits `params(EmailQuery)`.
-- **Reject:** the same handler also declares `params(EmailQuery)` when the extractor already contributes those parameters.
+If a custom `EmailQuery` extractor already contributes parameters through `Extractor::describe`, leave `params(EmailQuery)` out. Otherwise a single query field can appear twice. Check the final names after renaming fields or nesting routes. A JSON property with the same name as a query parameter doesn’t describe that parameter.
 
-Only diagnose duplicate or missing ownership when the source establishes it. Check the generated parameter list for custom extractors and nested routes. Use the final wire names, including renames, and compare by location and name.
+## Document fields and variants
 
-### `foli::openapi_operation_docs`
+`foli::openapi_field_docs` warns at the declaration and names a handler that exposes it. Add a `///` comment to the field or variant itself. A private Rust field can still appear in a public response.
 
-Require a nonempty first paragraph, a blank line and a nonempty description on every registered operation. Read effective Rust doc attributes, including `///`. Do not require endpoint documentation on private helpers. Suggest a short verb and object without a final period, then explain the consequence most relevant to the caller. Judge prose quality in review, not with a verb allowlist.
+For example, “Expiration time” adds little to `expires_at`. Say what expires and what the caller should do about it:
 
-### `foli::openapi_operation_patch`
+```rust
+/// Confirm the new code before this time or start setup again.
+pub expires_at: Timestamp,
+```
 
-Reject production code that targets an individual generated operation by path or operation ID to replace its request body, responses, security, tags or documentation after registration. Point to the override and suggest the owner in the table above. For example, fix a missing 403 on a recent-session endpoint in the extractor or problem contract, not by inserting it into a generated path.
+For an [enum with several outcomes](http/model.md#show-clients-what-comes-back), explain when each variant occurs as well as what its fields mean. Callers need both pieces of information.
 
-Allow shared document metadata, `Section::describe`, extractor descriptions and the registration adapter's normal use of `get_openapi_mut()`. Reading the generated document in a test is not a patch. Do not ban all mutable OpenAPI access.
+The warning follows known wrappers, collections, flattened fields, and response delegates. Document the properties the client sees, including optional and write-only fields. A flattened wrapper doesn’t introduce a new property of its own. If you describe a custom type as a string, document the string rather than its internal fields.
 
-## Warn
+## Don’t patch individual operations
 
-### `foli::openapi_field_docs`
-
-Flag missing descriptions on client-visible fields and variants declared by the application, including those nested inside wrappers. Follow schema reachability rather than Rust `pub` visibility. Report a shared field once at its declaration, not once per consuming operation. Exclude hidden fields, purely internal types, generated code and external protocol schemas.
-
-The warning names the Rust declaration and one registered handler that exposes it. Add `///` there, not on the handler or a wrapper. For example, `TotpSetup::expires_at` should explain what expires and what the caller must do next. A private field such as `VerifiedAddress::verified_at` still appears in the response. For `TotpProgress::VerifyOrCancel { expires_at }`, document both when the variant applies and what its deadline controls. These are separate facts even if the declarations share a line.
-
-- Follow known JSON and parameter wrappers, direct `IntoResponses` delegates and recognized extractor descriptions. Check nested payloads, including array elements and different instantiations of a generic page. A `ToSchema` derive alone is not evidence of exposure.
-- Skip members omitted by Utoipa's Serde skip flags or the applicable `#[schema(ignore)]` or `#[param(ignore)]`. Neither `ignore = false` nor `skip_serializing_if` hides a member unconditionally. `write_only` inputs still need documentation.
-- Follow `#[serde(flatten)]` and positional fields to their children without requiring prose for a nonexistent property. A scalar `value_type = String` still needs a field description but does not expose the original type's fields.
-
-This is a source warning, not proof about the rendered document. Check custom serializers, schema overrides, recursive generic wrappers and generated variant descriptions against the built contract.
+It’s fine for shared registration code to set document metadata or assign sections. Don’t look up one generated operation by path or ID to replace its security rules, responses, or description. Fix the source in the table above, regenerate the document, and check every endpoint that shares that source.
 
 ## Generated contract checks
 
-These require the built document or runtime examples. Keep them separate from source lints.
+The linter reads Rust source and compiler output. It doesn’t open the finished document. Test that document alongside real requests for [each router configuration](http/router.md#assembly-checks).
 
-- For each [assembled router configuration](http/router.md#assembly-checks), verify nonempty, unique operation IDs and exactly one declared navigation section per operation. Check the rendered summary and description are nonempty.
-- Check every path variable has exactly one required path parameter, with no extras. Look for duplicate query parameters and unresolved nested local schema references. Check that tagged response variants remain distinct.
-- Compare request bodies, status codes, media types and typed problem responses to representative requests. Include a wrapped JSON input and an endpoint whose only failure comes from extraction.
-- Check security alternatives explicitly. For example, the federation callback requires a browser cookie with or without a session; identity confirmation requires both. Do not infer either requirement from the URL.
-- Check that a session-only argument can contribute 401 even when its handler returns plain `Json<T>`. Confirm that public email entry does not acquire a session requirement through a shared wrapper.
+1. **Find the operation.** Check that its ID is unique, its section is correct, and its summary and description are present.
+2. **Build a request.** Each path variable needs exactly one required path parameter. Check for duplicate query parameters, broken schema references, and wrappers that hide the real body.
+3. **Try the authentication combinations.** Does the endpoint require both cookies or either one? Can an extractor return 401 even when the handler returns plain `Json<T>`?
+4. **Compare the responses.** Check success and failure statuses, media types, and bodies. If an enum has multiple outcomes, can the generated client tell them apart?
 
-## Review before shipping an API change
-
-Inspect the rendered Scalar operation and a generated TypeScript caller. Verify that callers can distinguish success variants, recover from actionable errors and resume multi-step operations after a reload. Preserve intentional ambiguity about account existence. Do not patch generated JSON or TypeScript to hide a source defect.
+The [notes API tests](https://github.com/foli-ag/foli-lint/blob/main/examples/notes-api/tests/http.rs) give a small example: they compare the schema of a created note with a list item, check that the request rejects unknown fields, and look for the 422 problem response.

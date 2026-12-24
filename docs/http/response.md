@@ -1,28 +1,23 @@
-# `http/response.rs` — proposed rules
+# Responses
 
-Use a standard typed response whenever it describes the entire success contract. Introduce a custom response only for transport behavior such as cookies, headers, redirects or distinct success statuses. Keep errors in [`http/error.rs`](../error.md).
+Most endpoints don’t need a `http/response.rs` file. If all you need is a status and a body, return one of these types from `sebs_utoipa_axum::response`:
 
-| Success | Standard type from `sebs_utoipa_axum::response` |
+| What the client receives | Handler success type |
 | --- | --- |
-| 200 JSON | `Json<T>` |
-| 201 with a resource | `Created<Json<T>>` |
-| 202 with or without a payload | `Accepted<Json<T>>` or `Accepted<()>` |
+| 200 and a JSON body | `Json<T>` |
+| 201 and the resource you just created | `Created<Json<T>>` |
+| 202 with a body | `Accepted<Json<T>>` |
+| 202 without a body | `Accepted<()>` |
 | 204 without a body | `NoContent` |
 
-## Deny
+Use [HTTP models](model.md) for the contents of the body and [HTTP problems](../error.md) for errors.
 
-### `foli::response_location`
+## When a status and body aren’t enough
 
-Define custom feature success wrappers and their response implementations in `http/response.rs`. Keep cookie issuance, clearing, redirect construction and response header mutation out of handlers. Return a named wrapper instead. Reuse shared wrappers across features; do not require a local file just to re-export one.
-
-This rule applies to feature endpoint responses, not every use of `IntoResponse`. Allow middleware, infrastructure implementing `IntoResponseParts`, policy denials and shared problem adapters.
-
-### `foli::response_contract`
-
-For each locally defined custom success type returned by a registered endpoint, require both Axum `IntoResponse` and Utoipa `IntoResponses`. Resolve the actual success type through `Result` and aliases. Count derived implementations. Do not require either trait on inner payloads carried by `Json<T>`. Use existing compiler errors when they already diagnose a missing trait.
+Signing out might clear a session cookie and return 204. Rather than building a tuple in the handler, give that outcome a name:
 
 ```rust
-// session/http/response.rs
+// src/session/http/response.rs
 pub(crate) struct LoggedOut;
 
 impl IntoResponse for LoggedOut {
@@ -38,23 +33,30 @@ impl IntoResponses for LoggedOut {
 }
 ```
 
-### `foli::response_typed_status`
+The handler can now return `Ok(LoggedOut)`. Any other handler that signs the caller out can return the same type.
 
-Use the standard success type from the table above inside `IntoResponse` when it expresses the intended status and body. Reject a raw status tuple or status override that duplicates it. For example, use `(Cookie::<Mfa>::set(token), Accepted(()))` instead of `(Cookie::<Mfa>::set(token), StatusCode::ACCEPTED)`. Reject a 204 paired with a known body; suggest `NoContent` or a body-bearing status, not silently dropping the payload.
+The two traits differ by one letter:
 
-Allow `Redirect::to(...)`, custom media types and statuses without an equivalent standard wrapper. Checking `response.status()` in middleware to add `WWW-Authenticate` is not constructing a success response.
+- Axum calls **`IntoResponse`** to send the response to the client.
+- Utoipa uses **`IntoResponses`** to describe the possible responses in OpenAPI.
 
-### `foli::response_typed_cookie`
+Implement or derive both for a custom success type. The `Note` inside `Json<Note>` doesn’t need either trait. Put the implementations beside the wrapper in `http/response.rs`, including the code that sets headers or builds redirects.
 
-In applications using `foli_axum_cookie`, reject direct writes to `Set-Cookie` in feature HTTP code, including header tuples, builders and `HeaderMap` mutations. Resolve header constants, aliases and case-insensitive literals. Use `Cookie::<K>::set(token)`, `Cookie::<K>::clear()` or a shared response part such as `StartBrowser`. The cookie adapter owns encoding, security attributes and appending multiple cookies without replacing earlier ones.
+## Choose a status that fits the body
 
-Do not flag the cookie adapter itself, inspection of response headers in tests or unrelated headers such as `Referrer-Policy`. A typed cookie still belongs in a response wrapper, not in the handler.
+Use the standard response types inside your wrapper too. For a pending challenge, return `(Cookie::<Mfa>::set(token), Accepted(()))` instead of setting `StatusCode::ACCEPTED` by hand.
 
-### `foli::response_status_mismatch`
+Don’t pair a 204 with `Json(value)`. If the client needs the value, choose a status that permits a body. Otherwise use `NoContent`. A redirect such as `Redirect::to(...)` or a custom media type can use its own representation.
 
-Compare the success statuses produced by `IntoResponse` with those declared by `IntoResponses` when both can be resolved. Follow known wrappers and delegated `responses()` calls. Compare distinct statuses, not the number of enum variants. Report a missing status at the runtime branch and point to the incomplete declaration. Do not infer a mismatch from an unresolved helper, a dynamic response map or a possible framework failure.
+## Set and clear cookies
 
-For example, `PasswordGrant` issues a session (204) or starts an MFA challenge (202). Its contract needs both:
+If you use `foli_axum_cookie`, call `Cookie::<K>::set(token)` or `Cookie::<K>::clear()`. The adapter handles encoding, security attributes, and appending multiple cookies. A direct `headers.insert(SET_COOKIE, value)` can replace a cookie you just set.
+
+Keep cookie credentials out of JSON bodies and examples. Test issuance and clearing, including the case where a response sets more than one cookie.
+
+## Document every success status
+
+Suppose a sign-in either issues a session (204) or starts an MFA challenge (202). A client needs to know about both branches:
 
 ```rust
 impl IntoResponses for PasswordGrant {
@@ -66,23 +68,14 @@ impl IntoResponses for PasswordGrant {
 }
 ```
 
-In contrast, `Updated` may clear a cookie on reset but not on enrollment. Both branches return 204 with no body, so one `NoContent::responses()` is sufficient.
+If two branches both return 204 with the same description, one entry is enough. `foli::response_status_mismatch` compares the statuses it can identify, not the number of variants.
 
-### `foli::response_redeclared_contract`
+## Reuse an existing description
 
-Reject a manually rebuilt OpenAPI entry when an existing response type's `responses()` supplies the complete contract. For example, `EmailAccepted` adds browser state and delegates to `Accepted::<()>::responses()`. Name the equivalent delegate in the diagnostic.
+`LoggedOut` delegates to `NoContent::responses()` because that already supplies its status and body description. There’s no need to rebuild the same map by hand.
 
-A matching status alone does not establish equivalence. Allow manual declarations when delegation would lose documented headers, media types, schema, descriptions or other metadata. If equivalence cannot be established, do not emit a deny diagnostic.
+If the public contract also promises a particular header, media type, schema, or redirect destination, include that information. Two responses with the same status aren’t necessarily interchangeable.
 
-## Contract tests and acceptance cases
+## Test each branch
 
-- **Pass:** `LoggedOut` clears the session cookie and advertises 204. A 204 response has no body.
-- **Pass:** `PasswordGrant` documents both the 204 session branch and the 202 MFA branch. Two branches with the same status and body may share one entry.
-- **Reject:** a handler returns `(Cookie::<Session>::set(token), NoContent)` directly. Suggest `SessionIssued(token)`.
-- **Reject:** `(StatusCode::NO_CONTENT, Json(value))` pairs a body with 204 (`response_typed_status`).
-- **Reject:** `headers.insert(SET_COOKIE, value)` bypasses the cookie adapter (`response_typed_cookie`).
-- **Reject:** `PasswordGrant` advertises only 204 despite its known 202 branch (`response_status_mismatch`).
-- **Reject:** `LoggedOut` manually recreates the exact `NoContent::responses()` entry (`response_redeclared_contract`).
-- **Pass:** federation's `Completed` declares a 303 response with a custom description of the redirect destinations.
-- **Contract test:** exercise each branch and compare status, media type and payload with the generated operation. Check that the federation callback sends the intended `Location` and `Referrer-Policy: no-referrer` on every 303 branch.
-- **Cookie test:** verify issuance, clearing and preservation of multiple `Set-Cookie` headers. A reused browser binding need not issue another cookie. Never include a cookie credential in the JSON body or an example.
+Compare the status, media type, and body of each response with the [generated operation](../open-api.md#generated-contract-checks). Check that 204 responses are empty. For a redirect, verify the actual `Location` and any required `Referrer-Policy` on every branch. A successful trait check can’t tell you where a browser will end up.

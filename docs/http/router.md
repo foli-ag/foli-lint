@@ -1,67 +1,77 @@
-# `http/router.rs` — proposed rules
+# Routers
 
-A feature router registers operations. A parent router merges subfeatures. The application router supplies shared state and layers, then serves the API and its generated description.
+If a handler compiles but you get a 404, follow the route from the feature to the application. Did the feature register the handler? Did its parent merge that router? Did the server mount the branch you’re testing?
+
+## Register an operation
+
+A feature registers its own [handlers](handler.md) in `http/router.rs`. Here’s the [notes API](../anatomy.md):
 
 ```rust
-// session/http/router.rs
-pub(crate) fn router() -> OpenApiRouter<AppState> {
-    route!(Sessions, handler::current)
-        .merge(route!(Sessions, handler::list))
-        .merge(route!(Sessions, handler::logout))
-        .merge(route!(Sessions, handler::revoke))
+// src/notes/http/router.rs
+use axum::extract::FromRef;
+use utoipa_axum::router::OpenApiRouter;
+
+use super::handler;
+use crate::{notes::NotesWorkflow, open_api::route};
+
+pub fn routes<S>() -> OpenApiRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+    NotesWorkflow: FromRef<S>,
+{
+    route!(Notes, handler::create_note).merge(route!(Notes, handler::list_notes))
 }
 ```
 
-## Deny
+`#[utoipa::path]` describes an operation. It doesn’t register it. The shared `route!` macro in `src/open_api.rs` registers the handler and assigns it to a section of the [OpenAPI document](../open-api.md).
 
-### `foli::router_registration`
+Choose the section by the caller’s task, not the URL or directory. A session feature could register some operations under `Sessions` and others under `Reauthentication`. Calling Axum’s `.route(...)` or `utoipa_axum::routes!` directly in the feature bypasses the shared registration code.
 
-In the Foli OpenAPI profile, register public feature operations in their owning `http/router.rs` using `route!(Section, handler::operation)` and return an `OpenApiRouter`. Reject direct Axum route registration or direct `utoipa_axum::routes!` calls that bypass section and extractor metadata. Resolve the registration macro rather than matching its spelling.
+## Merge routes before splitting them
 
-Allow the shared macro implementation in `open_api.rs`, the application router's final conversion to Axum, and infrastructure routes such as the documentation UI. A registration attaches a typed `Section` for the caller's task, not necessarily the feature's name. For example, the session router registers both `Sessions` and `Reauthentication` operations.
-
-### `foli::router_composition`
-
-Keep the live routes and their OpenAPI descriptions together until application assembly. A parent such as `account/router.rs` merges subfeature routers. Reject extracting the Axum router or discarding the OpenAPI document in a production feature or parent router. Point to the early split and suggest moving it to the application root. Allow test-only calls to `into_openapi()`.
+Keep returning `OpenApiRouter<S>` while you combine features. A parent such as `src/account/router.rs` can merge subfeatures without defining any handlers of its own:
 
 ```rust
-// account/router.rs — keep the document attached through composition.
 pub(crate) fn email_router() -> OpenApiRouter<EmailState> {
     deletion::http::email_router().merge(email::http::email_router())
 }
 ```
 
-The root can call `split_for_parts()` after the configured branches are merged. Serve the resulting document, not a separately maintained list of endpoints.
+If a parent returns just the Axum router, its routes can work while their documentation disappears. Wait until `src/router.rs` to call `split_for_parts()`. The notes app serves the document it gets from that split:
 
-### `foli::router_coverage`
+```rust
+// src/router.rs
+pub fn app() -> Router {
+    let (router, spec) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .merge(notes::routes())
+        .split_for_parts();
 
-Pair each annotated [feature handler](handler.md) with its registration by resolved function identity. Report an unregistered operation at its declaration. Reject duplicate registration of the same HTTP method and effective path in a single assembled API; point to both registrations. Different methods on one path are valid.
-
-Combine known nesting prefixes before comparing paths. Compare ordinary path captures by position rather than spelling: `GET /accounts/{id}` and `GET /accounts/{account_id}` conflict. Keep literal segments, single captures and catch-all captures distinct. Do not collapse different paths merely because both can match a particular request.
-
-Account for active configuration and separately built routers. If two routers might be mutually exclusive and composition cannot be established statically, check the actual builds instead of reporting a collision. Do not flag unannotated helpers or infer ownership from a URL prefix.
-
-### `foli::router_state_binding`
-
-Bind shared application state and install application-wide middleware at the application root. Reject binding a configured aggregate state such as `AppState` or `EmailState` in a feature or parent router. Return `OpenApiRouter<S>` awaiting that state instead. Apply the same rule to middleware explicitly designated as root-owned, not to every `.layer(...)` call.
-
-Resolve state and layer types, including aliases. Do not infer ownership from a method name. Dedicated provider state and feature-local layers are valid.
-
-```text
-error[foli::router_state_binding]: feature router binds shared EmailState
-  = help: Return OpenApiRouter<EmailState> from the feature.
-  = help: Merge it with the other email routes before calling with_state in src/router.rs.
+    router
+        .route("/openapi.json", get(Json(spec)))
+        .with_state(AppState::default())
+}
 ```
 
-## Review and acceptance cases
+Here `Json` is Axum’s wrapper for the document itself. Feature handlers use the [Utoipa-aware wrapper](handler.md#read-the-body-last).
 
-- **Pass:** a feature with mixed dependencies exposes `router()` for `AppState` and `email_router()` for `EmailState`. An email-only feature can expose just `router() -> OpenApiRouter<EmailState>`.
-- **Pass:** OIDC binds its provider locally; the root attaches shared session layers only to applicable routers.
-- **Pass:** a deletion operation under `/auth/email/...` remains in the deletion feature. Choose its [section](../open-api.md) by the caller's task.
-- **Reject:** a public endpoint is mounted with a raw `.route(...)` and never receives the shared registration metadata.
-- **Reject:** a parent merges child routers but returns only the Axum half of `split_for_parts()`.
-- **Reject:** a direct registration and a nested registration produce the same method and effective path in the same build.
+## Bind shared state at the root
+
+Return a router that still needs its state, such as `OpenApiRouter<EmailState>`. In `src/router.rs`, merge the relevant branches before calling `with_state` for that [application state](../architecture.md#application-state).
+
+A feature can expose separate routers for different states. It can also supply its own provider and install local middleware. Keep application-wide middleware at the root; the linter checks configured state types but doesn’t classify middleware for you.
+
+## Find a missing or duplicate route
+
+`foli::router_coverage` looks for annotated handlers with no registration and for conflicting registrations. Compare the method and the **full path after nesting**:
+
+- `GET /notes` and `POST /notes` are different operations.
+- `GET /notes/{id}` and `GET /notes/{note_id}` conflict. Renaming a capture doesn’t change the route.
+- Mounting `GET /{id}` under `/notes` can produce the same conflict as registering `GET /notes/{id}` directly.
+
+Finding a registration doesn’t prove your server uses it. The checker can follow some merges and literal prefixes, but not every conditional branch.
 
 ## Assembly checks
 
-Exercise the application router, not just isolated feature routers. For example, with `AppState` and no `EmailState`, session listing remains available while email reauthentication is absent. With both states, both groups should be present. Compare mounted operations with the [generated document](../open-api.md) for each build. Only expect a route to disappear when its router is conditionally mounted: a handler using `State<Option<Federation>>` may intentionally remain mounted when its provider is unavailable.
+Test the application router in each configuration you ship. For example, without `EmailState` you might expect session listing to work and email reauthentication to be absent. With both states, test both groups. Compare the mounted routes to the [generated document](../open-api.md#generated-contract-checks) each time.
+
+An optional provider is different from an optional route. A handler that takes `State<Option<Federation>>` can stay mounted and return an error when the provider is unavailable.
