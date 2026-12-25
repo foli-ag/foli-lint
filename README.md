@@ -4,7 +4,11 @@
 
 Use the [foli-lint skill](skills/foli-lint/SKILL.md) to build an Axum feature from scratch or work through a diagnostic.
 
-## Quickstart (Nushell)
+## Install
+
+Follow the [installation guide](https://foli-ag.github.io/foli-lint/#install-from-cratesio) to install both `cargo-foli-lint` and `foli-lint-driver`. The driver needs the matching nightly compiler. Your application can stay on stable Rust.
+
+## Try it from source (Nushell)
 
 From the `foli-lint` root on x86_64 Linux with Nix flakes, run the full linter and tests on [the notes API](examples/notes-api), then start the server:
 

@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -16,6 +18,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check both crate versions against the release tag
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          for manifest in ('Cargo.toml', 'driver/Cargo.toml'):
+              version = tomllib.loads(pathlib.Path(manifest).read_text())['package']['version']
+              if os.environ['RELEASE_TAG'] != f'v{version}':
+                  raise SystemExit(f'{manifest} requires release tag v{version}')
+          PY
       # Ubuntu blocks the user namespaces that the Nix sandbox needs.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
@@ -23,3 +37,37 @@ jobs:
           nix_version: '2.35.6'
           github_access_token: ''
       - run: nix flake check --no-update-lock-file --print-build-logs
+      - name: Verify both crates without uploading
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+        run: |
+          nix develop .#driver -c cargo publish --locked --dry-run --manifest-path driver/Cargo.toml
+          nix develop -c cargo publish --locked --dry-run
+
+  publish:
+    if: github.event_name == 'release'
+    needs: flake-check
+    runs-on: ubuntu-latest
+    environment: release
+    concurrency: crates-io
+    env:
+      BOOTSTRAP: ${{ secrets.CRATES_IO_BOOTSTRAP_TOKEN != '' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the compiler specified by driver/rust-toolchain.toml
+        working-directory: driver
+        run: cargo --version
+      - name: Authenticate with crates.io Trusted Publishing
+        id: auth
+        if: env.BOOTSTRAP == 'false'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish the driver, then the Cargo command
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_BOOTSTRAP_TOKEN || steps.auth.outputs.token }}
+        run: |
+          (cd driver && cargo publish --locked)
+          cargo publish --locked

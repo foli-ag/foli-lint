@@ -3,6 +3,10 @@ name = "cargo-foli-lint"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+description = "Check the structure, database access, and HTTP contracts of an Axum application"
+repository = "https://github.com/foli-ag/foli-lint"
+documentation = "https://foli-ag.github.io/foli-lint/"
+include = ["/src/**", "/README.md", "/LICENSE"]
 
 [dependencies]
 globset = "0.4"
