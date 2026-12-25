@@ -2,7 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{Sources, check};
+use super::Sources;
+use crate::config;
 
 /// Real files exercise discovery on repeated runs, including files rustc never opens.
 pub(crate) struct Tree(pub(crate) PathBuf);
@@ -39,12 +40,28 @@ impl Tree {
         self.put("foli-lint.toml", &text);
     }
 
-    fn output(&self) -> String {
-        Sources::load(&self.0)
-            .unwrap()
-            .layout(&self.0)
-            .unwrap()
-            .output()
+    /// The entry points Cargo would find with default settings.
+    pub(crate) fn sources(&self) -> Sources {
+        let roots: Vec<_> = ["src/lib.rs", "src/main.rs"]
+            .map(PathBuf::from)
+            .into_iter()
+            .filter(|path| self.0.join(path).exists())
+            .collect();
+        Sources::load(&self.0, &roots).unwrap()
+    }
+
+    pub(crate) fn output(&self) -> String {
+        self.output_of(&self.sources())
+    }
+
+    fn output_of(&self, sources: &Sources) -> String {
+        let config = config::load(&self.0).unwrap();
+        sources.layout(&self.0, &config).unwrap().output()
+    }
+
+    #[track_caller]
+    pub(crate) fn assert_clean(&self) {
+        assert_eq!(self.output(), "");
     }
 }
 
@@ -58,18 +75,27 @@ impl Drop for Tree {
 fn application_roots_are_not_a_required_pair() {
     for path in ["src/lib.rs", "src/main.rs"] {
         let tree = Tree::new(&[(path, "")]);
-        check(&tree.0).unwrap();
+        tree.assert_clean();
     }
-    let tree = Tree::new(&[
-        ("src/main.rs", ""),
-        ("Cargo.toml", "[package]\nname='app'\n[lib]\n"),
-    ]);
-    assert!(tree.output().contains("src/lib.rs"));
-    tree.put(
-        "Cargo.toml",
-        "[package]\nname='app'\nautobins=false\n[[bin]]\nname='app'\npath='src/main.rs'",
+    let tree = Tree::new(&[("src/main.rs", "")]);
+    let roots = ["src/lib.rs", "src/main.rs"].map(PathBuf::from);
+    let sources = Sources::load(&tree.0, &roots).unwrap();
+    let out = tree.output_of(&sources);
+    assert!(
+        out.contains("entry point is missing\n  --> src/lib.rs"),
+        "{out}"
     );
-    check(&tree.0).unwrap();
+}
+
+#[test]
+fn tests_alone_are_not_an_application() {
+    let tree = Tree::new(&[("tests/check.rs", "")]);
+    fs::create_dir(tree.0.join("src")).unwrap();
+    let out = tree.output();
+    assert!(
+        out.contains("no application entry point\n  --> Cargo.toml"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -103,7 +129,7 @@ fn recursive_roles_splits_and_conditional_modules() {
         ("src/account/deletion/sql/list_v2.sql", ""),
         ("tests/helpers.rs", "not rust"),
     ]);
-    check(&tree.0).unwrap();
+    tree.assert_clean();
     tree.put("src/account/deletion/http/helpers.rs", "");
     let out = tree.output();
     assert_eq!(out.matches("error[").count(), 1, "{out}");
@@ -232,7 +258,7 @@ fn an_empty_feature_needs_a_real_role_not_just_an_exempt_asset() {
     t.except(&["src/account/extra.html"]);
     assert!(t.output().contains("no roles"));
     t.except(&["src/account/"]);
-    check(&t.0).unwrap();
+    t.assert_clean();
 }
 
 #[test]
@@ -259,7 +285,9 @@ fn parse_failure_must_not_look_like_a_success_or_unused_omission() {
     let out = t.output();
     assert!(out.contains("src/a/workflow.rs:1:") && out.contains("Fix the Rust syntax"));
     assert_eq!(out.matches("error[").count(), 1);
-    let error = crate::workflow::check(&t.0).unwrap_err().to_string();
+    let error = crate::workflow::check(&t.sources())
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("incomplete workflow scan"));
 }
 
@@ -274,7 +302,7 @@ fn private_test_link_requires_both_scope_and_destination() {
         ("test/private/check.rs", ""),
         ("test/other.rs", ""),
     ]);
-    check(&tree.0).unwrap();
+    tree.assert_clean();
     for invalid in [
         "#[cfg(not(test))] #[path=\"../test/private/check.rs\"] mod tests;",
         "#[cfg(any(test,unix))] #[path=\"../test/private/check.rs\"] mod tests;",
@@ -303,7 +331,7 @@ fn globstar_is_zero_or_more_segments_and_star_only_one() {
     assert_eq!(out.matches("error[").count(), 2, "{out}");
     assert!(!out.contains("email/cleanup.rs"));
     tree.except(&["src/account/**/cleanup.rs"]);
-    check(&tree.0).unwrap();
+    tree.assert_clean();
     tree.except(&["src/account/email/cleanup.rs"]);
     assert_eq!(tree.output().matches("error[").count(), 2);
 }
@@ -346,7 +374,7 @@ fn directory_globs_have_component_boundaries_and_staleness_depends_on_violations
     assert_eq!(out.matches("unused layout exception").count(), 2, "{out}");
     assert_eq!(out.matches("error[").count(), 3, "{out}");
     tree.except(&["src/adapters/", "src/a/adapters/", "src/adapters_extra/"]);
-    check(&tree.0).unwrap();
+    tree.assert_clean();
 }
 
 #[test]

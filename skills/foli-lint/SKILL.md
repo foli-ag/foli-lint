@@ -5,6 +5,8 @@ description: Use when building, changing or reviewing a Rust Axum feature under 
 
 # Build a feature with foli-lint
 
+The guides below use a fictional `notes` API to illustrate good practices you can apply to your own features.
+
 - [Build POST and GET /notes](references/first-feature.md)
 - [Place modules and split features](references/layout.md)
 - [Coordinate writes and inject workflows](references/workflows.md)

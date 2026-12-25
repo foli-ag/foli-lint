@@ -10,7 +10,8 @@ use rustc_span::{
 };
 use rustc_trait_selection::infer::{InferCtxtExt, TyCtxtInferExt};
 
-use super::handler::{Operation, adt_path, feature, path};
+use super::super::resolve::path;
+use super::handler::{Operation, adt_path, feature};
 
 declare_tool_lint! { pub foli::EXTRACTOR_LOCATION, Deny, "feature extraction implemented outside http/extractor.rs" }
 declare_tool_lint! { pub foli::EXTRACTOR_CONTRACT, Deny, "operation argument without an extractor description" }
@@ -116,7 +117,7 @@ impl<'tcx> LateLintPass<'tcx> for Extractors {
         let trait_ref = tcx
             .impl_trait_ref(id)
             .instantiate_identity()
-            .skip_norm_wip();
+            .skip_normalization();
         let api = path(tcx, trait_ref.def_id);
         let extraction = matches!(
             api.as_str(),

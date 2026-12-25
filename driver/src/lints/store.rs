@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rustc_ast::{LitKind, token, tokenstream::TokenTree};
-use rustc_attr_ir::{Attribute, AttributeKind, lint::LintCheckKind};
 use rustc_errors::DiagDecorator;
 use rustc_hir::{self as hir, Expr, ExprKind, HirId, ItemKind, Node};
 use rustc_lint::{LateContext, LateLintPass, Lint, LintStore, declare_tool_lint, impl_lint_pass};
@@ -15,10 +14,13 @@ use rustc_span::{
     def_id::{DefId, LocalDefId},
 };
 
+use super::resolve::{callee, declared_ty, path, signature};
+
 declare_tool_lint! { pub foli::STORE_BORROWED_DB, Deny, "a store must borrow only a database handle" }
 declare_tool_lint! { pub foli::STORE_TRANSACTION_BOUNDARY, Deny, "the caller owns the database transaction" }
 declare_tool_lint! { pub foli::STORE_QUERY_FILE, Deny, "store SQL belongs in a feature-local file" }
-declare_tool_lint! { pub foli::STORE_QUERY_MODEL, Deny, "store queries must project into feature models or return at most one scalar column" }
+// The driver also sets -F after Cargo's lint flags. Keep this out of every group.
+declare_tool_lint! { pub foli::STORE_QUERY_MODEL, Forbid, "store queries must project into feature models or return at most one scalar column" }
 declare_tool_lint! { pub foli::STORE_ACCESSOR, Deny, "store access must follow the feature path" }
 declare_tool_lint! { pub foli::STORE_METHOD, Warn, "persistence operations belong on the mutable store" }
 
@@ -35,7 +37,6 @@ struct Stores {
     access: HashMap<DefId, Vec<Edge>>,
     calls: HashMap<(DefId, DefId, DefId), (HirId, Span)>,
     specializations: HashSet<(DefId, usize)>,
-    stale_exceptions: Vec<Span>,
     queries: HashSet<Span>,
     free_functions: HashSet<DefId>,
 }
@@ -65,7 +66,7 @@ fn scalar_output_proven<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) ->
     callee(cx, expr.peel_blocks()).is_some_and(|id| {
         !id.is_local()
             && matches!(
-                definition(cx.tcx, id).as_str(),
+                path(cx.tcx, id).as_str(),
                 "sqlx_core::query::query_with_result"
                     | "sqlx_core::query_scalar::query_scalar_with_result"
             )
@@ -91,14 +92,6 @@ fn report(
     );
 }
 
-fn definition(tcx: TyCtxt<'_>, id: DefId) -> String {
-    format!(
-        "{}{}",
-        tcx.crate_name(id.krate),
-        tcx.def_path(id).to_string_no_crate_verbose()
-    )
-}
-
 fn source(tcx: TyCtxt<'_>, span: Span) -> Option<PathBuf> {
     let FileName::Real(file) = tcx.sess.source_map().span_to_filename(span) else {
         return None;
@@ -106,10 +99,10 @@ fn source(tcx: TyCtxt<'_>, span: Span) -> Option<PathBuf> {
     file.local_path()?.canonicalize().ok()
 }
 
-fn handle(tcx: TyCtxt<'_>, id: DefId) -> bool {
+pub(super) fn handle(tcx: TyCtxt<'_>, id: DefId) -> bool {
     !id.is_local()
         && matches!(
-            definition(tcx, id).as_str(),
+            path(tcx, id).as_str(),
             "sqlx_postgres::connection::PgConnection"
                 | "sqlx_sqlite::connection::SqliteConnection"
                 | "sqlx_mysql::connection::MySqlConnection"
@@ -126,30 +119,18 @@ pub(super) fn database_handle<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         return false;
     };
     let id = def.did();
-    let sqlx = |id: DefId| {
-        handle(tcx, id) || (!id.is_local() && definition(tcx, id) == "sqlx_core::pool::Pool")
-    };
+    let sqlx =
+        |id: DefId| handle(tcx, id) || (!id.is_local() && path(tcx, id) == "sqlx_core::pool::Pool");
     if !id.is_local() {
         return sqlx(id);
     }
     def.is_struct()
-        && definition(tcx, id).contains("::store::")
+        && path(tcx, id).contains("::store::")
         && def.all_fields().any(|field| {
             let concrete = field.ty(tcx, args).skip_normalization().peel_refs();
             concrete.ty_adt_def().is_some_and(|adt| sqlx(adt.did()))
                 || database_type(tcx, id, declared_ty(tcx, field.did).peel_refs())
         })
-}
-
-fn declared_ty(tcx: TyCtxt<'_>, id: DefId) -> Ty<'_> {
-    tcx.type_of(id).instantiate_identity().skip_normalization()
-}
-
-fn signature(tcx: TyCtxt<'_>, id: DefId) -> ty::FnSig<'_> {
-    tcx.fn_sig(id)
-        .instantiate_identity()
-        .skip_normalization()
-        .skip_binder()
 }
 
 fn mutable_method(tcx: TyCtxt<'_>, id: DefId) -> bool {
@@ -197,7 +178,7 @@ fn database_type<'tcx>(tcx: TyCtxt<'tcx>, owner: DefId, ty: Ty<'tcx>) -> bool {
         if bound.self_ty() != ty || bound.polarity != ty::ClausePolarity::Positive {
             return false;
         }
-        match definition(tcx, bound.def_id()).as_str() {
+        match path(tcx, bound.def_id()).as_str() {
             "sqlx_core::connection::Connection" => true,
             "core::convert::AsMut" => bound
                 .trait_ref
@@ -493,23 +474,12 @@ impl Stores {
     }
 }
 
-fn callee<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) -> Option<DefId> {
-    match expr.kind {
-        ExprKind::MethodCall(..) => cx.typeck_results().type_dependent_def_id(expr.hir_id),
-        ExprKind::Call(func, _) => match cx.typeck_results().expr_ty(func).kind() {
-            ty::FnDef(id, _) => Some(id),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 fn api_owner(tcx: TyCtxt<'_>, id: DefId) -> Option<String> {
     if let Some(trait_id) = tcx.trait_of_assoc(id) {
-        return Some(definition(tcx, trait_id));
+        return Some(path(tcx, trait_id));
     }
     let imp = tcx.inherent_impl_of_assoc(id)?;
-    Some(definition(tcx, declared_ty(tcx, imp).ty_adt_def()?.did()))
+    Some(path(tcx, declared_ty(tcx, imp).ty_adt_def()?.did()))
 }
 
 fn boundary(tcx: TyCtxt<'_>, id: DefId) -> bool {
@@ -563,11 +533,11 @@ fn inline_query<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>, id: DefId)
             ty.is_str()
                 || ty
                     .ty_adt_def()
-                    .is_some_and(|def| definition(tcx, def.did()) == "sqlx_core::sql_str::SqlStr")
+                    .is_some_and(|def| path(tcx, def.did()) == "sqlx_core::sql_str::SqlStr")
         });
     }
     matches!(
-        definition(tcx, id).as_str(),
+        path(tcx, id).as_str(),
         "sqlx_core::query::query"
             | "sqlx_core::query::query_with"
             | "sqlx_core::query::query_with_result"
@@ -809,9 +779,6 @@ impl Stores {
 impl<'tcx> LateLintPass<'tcx> for Stores {
     fn check_crate(&mut self, cx: &LateContext<'tcx>) {
         let tcx = cx.tcx;
-        if tcx.sess.opts.test {
-            return;
-        }
         let Some(root) = std::env::var_os("CARGO_MANIFEST_DIR")
             // source() resolves symlinks, so the prefix must too.
             .and_then(|p| PathBuf::from(p).join("src").canonicalize().ok())
@@ -861,9 +828,9 @@ impl<'tcx> LateLintPass<'tcx> for Stores {
                     || data.fields().iter().any(|field| {
                         let ty = declared_ty(tcx, field.def_id.to_def_id()).peel_refs();
                         database_type(tcx, id, ty)
-                            || ty.ty_adt_def().is_some_and(|def| {
-                                definition(tcx, def.did()) == "sqlx_core::pool::Pool"
-                            })
+                            || ty
+                                .ty_adt_def()
+                                .is_some_and(|def| path(tcx, def.did()) == "sqlx_core::pool::Pool")
                     }))
             {
                 report(
@@ -878,29 +845,6 @@ impl<'tcx> LateLintPass<'tcx> for Stores {
         }
     }
 
-    fn check_attribute(&mut self, cx: &LateContext<'tcx>, attr: &'tcx Attribute) {
-        if self.features.is_empty() {
-            return;
-        }
-        let Attribute::Parsed(AttributeKind::LintCheck(checks)) = attr else {
-            return;
-        };
-        let id = cx.last_node_with_lint_attrs;
-        for check in checks {
-            if !matches!(check.kind, LintCheckKind::Allow | LintCheckKind::Expect)
-                || check.lint_name_normalized.to_string() != "foli::store_query_model"
-            {
-                continue;
-            }
-            // rustc also visits the enclosing Stmt with the same attributes.
-            if matches!(cx.tcx.hir_node(id), Node::Stmt(stmt) if matches!(stmt.kind, hir::StmtKind::Let(_)))
-            {
-                continue;
-            }
-            self.stale_exceptions.push(check.lint_span);
-        }
-    }
-
     fn check_crate_post(&mut self, cx: &LateContext<'tcx>) {
         if cx.tcx.dcx().has_errors_excluding_lint_errors().is_some() {
             return;
@@ -909,14 +853,6 @@ impl<'tcx> LateLintPass<'tcx> for Stores {
         features.sort_by_key(|(_, feature)| &feature.directory);
         for (&module, feature) in features {
             feature.check(cx.tcx, module, self);
-        }
-        // A lint emitted at the statement would be silenced by the very
-        // attribute being rejected, so this is a hard error.
-        for &span in &self.stale_exceptions {
-            cx.tcx.dcx()
-                .struct_span_err(span, "foli::store_query_model: obsolete query projection exception")
-                .with_help("remove this exception; `query_file_scalar!` needs none for zero or one output column, and `query_file_as!` requires a feature model")
-                .emit();
         }
     }
 

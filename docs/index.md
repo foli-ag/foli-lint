@@ -6,7 +6,7 @@ The rules assume a [feature-based layout](structure.md). If you use SQLx and Uto
 
 ## Install from crates.io
 
-Use Cargo and rustup to install the command and its compiler driver. The driver needs a specific nightly compiler to inspect Rust types. Your app can stay on stable Rust.
+Use Cargo and rustup to install the command and its compiler driver. The driver needs a specific nightly compiler to inspect Rust types. Your app can stay on stable Rust. foli-lint runs only on Linux.
 
 ```nu
 cargo install cargo-foli-lint --locked

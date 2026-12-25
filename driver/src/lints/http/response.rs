@@ -15,7 +15,9 @@ use rustc_span::{
 };
 use rustc_trait_selection::infer::InferCtxtExt;
 
-use super::super::open_api::{Registration, adt, inherent, literal, path, signature};
+use super::super::open_api::{Registration, adt, inherent, literal, signature};
+use super::super::resolve::{module, path};
+use super::handler::{AXUM_JSON, JSON};
 
 declare_tool_lint! { pub foli::RESPONSE_LOCATION, Deny, "feature transport behavior outside http/response.rs" }
 declare_tool_lint! { pub foli::RESPONSE_CONTRACT, Deny, "custom success missing its runtime or OpenAPI contract" }
@@ -27,8 +29,6 @@ declare_tool_lint! { pub foli::RESPONSE_REDECLARED_CONTRACT, Deny, "rebuilding a
 const RUNTIME: &str = "axum_core::response::into_response::IntoResponse";
 const SCHEMA: &str = "utoipa::IntoResponses";
 const STATUS: &str = "http::status::StatusCode";
-const JSON: &str = "sebs_utoipa_axum::response::Json";
-const AXUM_JSON: &str = "axum::json::Json";
 const HEADERS: &str = "http::header::map::HeaderMap";
 const BUILDER: &str = "http::response::Builder";
 const REDIRECT: &str = "axum::response::redirect::Redirect";
@@ -56,11 +56,6 @@ fn standard(name: &str) -> Option<u16> {
         "sebs_utoipa_axum::response::NoContent" => Some(204),
         _ => None,
     }
-}
-
-fn module(tcx: TyCtxt<'_>, id: LocalDefId) -> String {
-    tcx.def_path(tcx.parent_module_from_def_id(id).to_def_id())
-        .to_string_no_crate_verbose()
 }
 
 impl<'tcx> LateLintPass<'tcx> for Responses {
@@ -114,7 +109,7 @@ impl<'tcx> LateLintPass<'tcx> for Responses {
         let tcx = cx.tcx;
         let owner = expr.hir_id.owner.def_id;
         let here = module(tcx, owner);
-        if !here.contains("::http::") || tcx.sess.opts.test {
+        if !here.contains("::http::") {
             return;
         }
         let body = Body {

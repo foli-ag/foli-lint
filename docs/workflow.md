@@ -29,12 +29,12 @@ Define one struct in `workflow.rs`. It holds whatever the use case needs, for ex
 ```rust
 // src/notes/workflow.rs
 #[derive(Clone)]
-pub(crate) struct NotesWorkflow {
+pub(crate) struct Notes {
     pool: PgPool,
 }
 ```
 
-There’s no required name, visibility, field list, or marker. Construct the workflow in `src/state.rs` and [give it to the handler through `FromRef`](http/handler.md#extract-the-workflow).
+Use the plural of the entity name for the workflow: `Note` is one note, and `Notes` creates and lists notes. This is a naming convention, not a lint requirement. Construct the workflow in `src/state.rs` and [give it to the handler through `FromRef`](http/handler.md#extract-the-workflow).
 
 If you see `foli::multiple_workflows`, move value types to [`model/mod.rs`](model.md). If the second struct represents a different workflow, give it a [subfeature](structure.md#split-a-file-or-add-a-subfeature).
 
@@ -52,7 +52,7 @@ If the file deliberately adds methods to another workflow, explain that on the p
     foli_lint,
     allow(
         foli::missing_workflow,
-        reason = "Revision history adds methods to the parent NotesWorkflow"
+        reason = "Revision history adds methods to the parent Notes workflow"
     )
 )]
 mod workflow;

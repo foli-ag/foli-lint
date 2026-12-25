@@ -34,6 +34,8 @@ struct Package {
     name: String,
     root: PathBuf,
     bins: Vec<String>,
+    // Library and binary entry points, relative to `root`.
+    entries: Vec<PathBuf>,
 }
 
 impl Package {
@@ -89,23 +91,31 @@ impl Package {
             .and_then(Path::parent)
             .ok_or("missing absolute package manifest path in Cargo metadata")?
             .to_owned();
-        let bins = member["targets"]
+        let targets = member["targets"]
             .as_array()
-            .ok_or("missing targets in Cargo metadata")?
+            .ok_or("missing targets in Cargo metadata")?;
+        let bins = targets
             .iter()
             .filter(|target| target["kind"][0] == "bin")
             .filter_map(|target| target["name"].as_str())
             .map(|name| name.replace('-', "_"))
             .collect();
-        Ok(Self { name, root, bins })
+        let entries = entries(targets, &root);
+        Ok(Self {
+            name,
+            root,
+            bins,
+            entries,
+        })
     }
 
-    fn check_source(&self) -> Result<(), Box<dyn Error>> {
+    fn check_source(&self, config: &toml::Table) -> Result<(), Box<dyn Error>> {
+        let sources = layout::Sources::load(&self.root, &self.entries)?;
         // Evaluate both before reporting failure: an invalid layout must not hide
         // a workflow violation (or vice versa).
         let checks = [
-            ("layout", layout::check(&self.root)),
-            ("workflow", workflow::check(&self.root)),
+            ("layout", layout::check(&self.root, &sources, config)),
+            ("workflow", workflow::check(&sources)),
         ];
         let mut failed = false;
         for (check, result) in checks {
@@ -121,6 +131,20 @@ impl Package {
     }
 }
 
+fn entries(targets: &[Value], root: &Path) -> Vec<PathBuf> {
+    targets
+        .iter()
+        .filter(|target| {
+            !matches!(
+                target["kind"][0].as_str(),
+                Some("custom-build" | "test" | "bench" | "example")
+            )
+        })
+        .filter_map(|target| target["src_path"].as_str().map(Path::new))
+        .map(|path| path.strip_prefix(root).unwrap_or(path).to_owned())
+        .collect()
+}
+
 fn choose<'a>(members: &'a [Value], name: Option<&str>) -> Result<&'a Value, String> {
     match (name, members) {
         (Some(name), _) => members
@@ -133,6 +157,19 @@ fn choose<'a>(members: &'a [Value], name: Option<&str>) -> Result<&'a Value, Str
             Err(format!("choose a package with -p: {}", names.join(", ")))
         }
     }
+}
+
+fn rustc_version(command: &mut Command) -> Result<String, String> {
+    let program = Path::new(command.get_program()).display().to_string();
+    let output = command
+        .arg("--version")
+        .output()
+        .map_err(|error| format!("could not run `{program}`: {error}"))?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("`{program}` failed: {}", error.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn run() -> Result<ExitCode, Box<dyn Error>> {
@@ -166,6 +203,27 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         return Err(format!("missing driver: {}", driver.display()).into());
     }
 
+    let driver = driver.canonicalize()?;
+    let rustc = sysroot.join("bin/rustc");
+    let mut libraries = vec![sysroot.join("lib")];
+    if let Some(paths) = env::var_os("LD_LIBRARY_PATH").filter(|paths| !paths.is_empty()) {
+        libraries.extend(env::split_paths(&paths));
+    }
+    let libraries = env::join_paths(libraries)?;
+    // Another toolchain would fail later, inside every dependency.
+    let found = rustc_version(&mut Command::new(&rustc))?;
+    let wanted = rustc_version(
+        Command::new(&driver)
+            .arg(&rustc)
+            .env("LD_LIBRARY_PATH", &libraries),
+    )?;
+    if found != wanted {
+        return Err(format!(
+            "FOLI_LINT_SYSROOT has {found}, but the driver was built for {wanted}; use the toolchain that built the driver"
+        )
+        .into());
+    }
+
     let cargo = sysroot.join("bin/cargo");
     let package = Package::select(&cargo, package.as_deref(), &options)?;
     let config = config::load(&package.root)?;
@@ -178,17 +236,14 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
 
     // Report both stages in one run, even if the source tree is invalid.
-    let source_result = package.check_source();
-    let mut libraries = vec![sysroot.join("lib")];
-    if let Some(paths) = env::var_os("LD_LIBRARY_PATH").filter(|paths| !paths.is_empty()) {
-        libraries.extend(env::split_paths(&paths));
-    }
+    let source_result = package.check_source(&config);
     let status = Command::new(&cargo)
         .args(["check", "--package", &package.name])
         .args(options)
-        .env("RUSTC", sysroot.join("bin/rustc"))
-        .env("RUSTC_WORKSPACE_WRAPPER", driver.canonicalize()?)
-        .env("LD_LIBRARY_PATH", env::join_paths(libraries)?)
+        .env("RUSTC", rustc)
+        .env("RUSTC_WORKSPACE_WRAPPER", driver)
+        .env("LD_LIBRARY_PATH", libraries)
+        .env("FOLI_LINT_VERSION", env!("CARGO_PKG_VERSION"))
         .env("FOLI_LINT_PACKAGE", package.name)
         .env("FOLI_LINT_AGGREGATES", aggregates.join(","))
         .env("FOLI_LINT_BINS", package.bins.join(","))
@@ -201,13 +256,29 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             )
         })?;
     source_result?;
-    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+    let code = status.code().and_then(|code| u8::try_from(code).ok());
+    Ok(ExitCode::from(code.unwrap_or(1)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::choose;
+    use super::{choose, entries};
     use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn only_library_and_binary_targets_are_entry_points() {
+        let targets = [
+            json!({"kind": ["cdylib", "rlib"], "src_path": "/app/src/lib.rs"}),
+            json!({"kind": ["bin"], "src_path": "/app/./src/server.rs"}),
+            json!({"kind": ["test"], "src_path": "/app/tests/http.rs"}),
+            json!({"kind": ["custom-build"], "src_path": "/app/build.rs"}),
+        ];
+        assert_eq!(
+            entries(&targets, Path::new("/app")),
+            [Path::new("src/lib.rs"), Path::new("src/server.rs")]
+        );
+    }
 
     #[test]
     fn package_is_optional_only_when_unambiguous() {

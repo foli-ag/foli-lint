@@ -30,7 +30,13 @@ The [repository workflow](https://github.com/foli-ag/foli-lint/blob/main/.github
 nix flake check --no-update-lock-file --print-build-logs
 ```
 
-This builds and tests the launcher and driver, tests and lints the [notes API](anatomy.md), and builds the documentation in strict mode. Keep the launcher, driver, example, and their lockfiles in the checkout.
+This builds and tests the launcher and driver, checks their formatting and Clippy lints, tests and lints the [notes API](anatomy.md), and builds the documentation in strict mode. Keep the launcher, driver, example, and their lockfiles in the checkout.
+
+It also lints [`tests/rules`](https://github.com/foli-ag/foli-lint/tree/main/tests/rules), an app that breaks every compiler rule on purpose. A `//~ rule_name` comment marks each line that must trigger a rule (`//~^` points at the line above), and the check fails if any finding is missing or unexpected. When you add or change a rule, update that app. To run only this check:
+
+```nu
+nix develop -c tests/rules/check.sh
+```
 
 To build just the documentation, run `nix build .#docs`. The site goes into `result/`. A separate [publishing workflow](https://github.com/foli-ag/foli-lint/blob/main/.github/workflows/docs.yml) deploys it to GitHub Pages.
 

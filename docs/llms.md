@@ -22,7 +22,7 @@ For example, try this in the [notes API](anatomy.md):
 
 > Add `GET /notes/{id}`. Return the same JSON object as `POST /notes`, or a 404 problem if the note doesn’t exist. Test both cases and check that the generated OpenAPI document describes them.
 
-If the agent extracts `State<AppState>`, `foli::handler_state` can point it to the narrower dependency. In this example, `State<NotesWorkflow>` is enough. The agent can reuse the existing `FromRef` implementation instead of passing the whole app to a helper.
+If the agent extracts `State<AppState>`, `foli::handler_state` can point it to the narrower dependency. In this example, `State<Notes>` is enough. The agent can reuse the existing `FromRef` implementation instead of passing the whole app to a helper.
 
 ## Review the behavior
 

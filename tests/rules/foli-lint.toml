@@ -1,0 +1,5 @@
+aggregates = ["rules::state::AppState"]
+
+[[structure.exceptions]]
+path = "src/intake/http/overrides.rs"
+reason = "Keeps the rejected overrides out of the main run"

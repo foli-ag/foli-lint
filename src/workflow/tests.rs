@@ -1,4 +1,4 @@
-use super::{Sources, check, inspect};
+use super::{check, inspect};
 use crate::layout::tests::Tree;
 
 const OMIT: &str = "#[cfg_attr(foli_lint, allow(foli::missing_workflow, reason = \"extends the parent\"))] mod workflow;";
@@ -12,7 +12,7 @@ fn tree(parent: &str, body: &str) -> Tree {
 }
 
 fn diagnostics(tree: &Tree) -> String {
-    inspect(&Sources::load(&tree.0).unwrap()).output()
+    inspect(&tree.sources()).output()
 }
 
 #[test]
@@ -24,7 +24,7 @@ fn the_sole_authored_struct_needs_no_marker() {
         "fn local() { struct Accounts; }",
         "macro_rules! extra { () => { struct Generated; } } extra!(); struct Accounts;",
     ] {
-        check(&tree("mod workflow;", body).0).unwrap();
+        check(&tree("mod workflow;", body).sources()).unwrap();
     }
 }
 
@@ -78,7 +78,7 @@ fn omission_permits_zero_workflows_but_does_not_cover_any_struct() {
     assert_eq!(out.matches("error[").count(), 1, "{out}");
     assert!(out.contains("missing_workflow]") && out.contains("mod workflow;"));
     t.put("src/account/mod.rs", OMIT);
-    check(&t.0).unwrap();
+    check(&t.sources()).unwrap();
     t.put("src/account/workflow.rs", "struct Model; struct Other;");
     let out = diagnostics(&t);
     assert_eq!(out.matches("error[").count(), 2, "{out}");
@@ -158,6 +158,6 @@ fn layout_exceptions_do_not_exempt_workflow_content() {
     let t = tree("mod workflow;", "struct Flow; struct Model;");
     t.except(&["src/account/"]);
     t.put("src/account/adapter.html", "");
-    crate::layout::check(&t.0).unwrap();
-    assert!(check(&t.0).is_err());
+    t.assert_clean();
+    assert!(check(&t.sources()).is_err());
 }

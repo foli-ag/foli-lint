@@ -41,7 +41,7 @@ In `src/notes/http/handler.rs`, `create_note` receives the parsed body and a wor
 /// The server assigns an ID and keeps the note in memory until it restarts.
 #[utoipa::path(post, path = "/notes")]
 pub(crate) async fn create_note(
-    State(notes): State<NotesWorkflow>,
+    State(notes): State<Notes>,
     Json(input): Json<CreateNote>,
 ) -> Result<Created<Json<Note>>, Problem<CreateNoteError>> {
     let note = notes

@@ -2,8 +2,7 @@
 //! handler name. The HTTP passes also consume this index and the resolved calls.
 use std::collections::{HashMap, HashSet};
 
-use rustc_ast::{LitKind, attr::AttributeExt, token::TokenKind as Token, tokenstream::TokenTree};
-use rustc_attr_ir::{AttrArgs, Attribute};
+use rustc_ast::{LitKind, attr::AttributeExt};
 use rustc_errors::DiagDecorator;
 use rustc_hir::{Expr, ExprKind, ItemKind, Node, QPath, def::Res};
 use rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
@@ -15,6 +14,8 @@ use rustc_span::{
     Span,
     def_id::{DefId, LocalDefId},
 };
+
+use super::resolve::{self, HelperOption, options, path};
 
 declare_tool_lint! { pub foli::OPENAPI_INFERRED_CONTRACT, Deny, "manually overriding an inferred operation contract" }
 declare_tool_lint! { pub foli::OPENAPI_PARAMETER_SOURCE, Deny, "missing or competing parameter owners" }
@@ -38,27 +39,13 @@ pub fn register(store: &mut LintStore) {
     store.register_late_lint_pass(Box::new(|_| Box::new(OpenApi::default())));
 }
 
-pub(super) fn path(tcx: TyCtxt<'_>, id: DefId) -> String {
-    format!(
-        "{}{}",
-        tcx.crate_name(id.krate),
-        tcx.def_path(id).to_string_no_crate_verbose()
-    )
-}
-
 pub(super) fn adt(tcx: TyCtxt<'_>, ty: Ty<'_>) -> String {
-    ty.peel_refs()
-        .ty_adt_def()
-        .map(|d| path(tcx, d.did()))
-        .unwrap_or_default()
+    resolve::adt(ty).map(|id| path(tcx, id)).unwrap_or_default()
 }
 
 pub(super) fn inherent(tcx: TyCtxt<'_>, id: DefId) -> Option<String> {
     let imp = tcx.inherent_impl_of_assoc(id)?;
-    Some(adt(
-        tcx,
-        tcx.type_of(imp).instantiate_identity().skip_normalization(),
-    ))
+    Some(adt(tcx, resolve::declared_ty(tcx, imp)))
 }
 
 pub(super) fn literal(expr: &Expr<'_>) -> Option<String> {
@@ -72,11 +59,7 @@ pub(super) fn literal(expr: &Expr<'_>) -> Option<String> {
 }
 
 pub(super) fn signature<'tcx>(tcx: TyCtxt<'tcx>, id: LocalDefId) -> (Vec<Ty<'tcx>>, Ty<'tcx>) {
-    let sig = tcx
-        .fn_sig(id)
-        .instantiate_identity()
-        .skip_normalization()
-        .skip_binder();
+    let sig = resolve::signature(tcx, id.to_def_id());
     let mut output = tcx
         .get_impl_future_output_ty(sig.output())
         .unwrap_or(sig.output());
@@ -295,9 +278,7 @@ impl<'tcx> LateLintPass<'tcx> for OpenApi<'tcx> {
                 .push(args.skip_binder().type_at(0));
         }
         if !expr.span.from_expansion() {
-            if !cx.tcx.sess.opts.test {
-                check_patch(cx, expr);
-            }
+            check_patch(cx, expr);
             if let Some(pair) = extractor_parameters(cx, expr) {
                 self.described.insert(pair);
             }
@@ -564,58 +545,36 @@ impl Surface {
             "String", "bool", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32",
             "u64", "u128", "usize", "f32", "f64",
         ];
-        let mut exposure = Exposure::Property;
-        for attr in tcx.hir_attrs(hir) {
-            let Attribute::DeriveHelper(attr) = attr else {
-                continue;
-            };
-            let [name] = attr.path.segments.as_ref() else {
-                continue;
-            };
-            let AttrArgs::Delimited(args) = &attr.args else {
-                continue;
-            };
-            let tokens: Vec<_> = args.tokens.iter().collect();
-            for option in tokens
-                .split(|tree| matches!(tree, TokenTree::Token(t, _) if t.kind == Token::Comma))
-            {
-                let Some(TokenTree::Token(key, _)) = option.first() else {
-                    continue;
-                };
-                let Token::Ident(key, _) = key.kind else {
-                    continue;
-                };
-                let value = match option {
-                    [_, TokenTree::Token(eq, _), TokenTree::Token(value, _)]
-                        if eq.kind == Token::Eq
-                            && let Token::Ident(name, _) = value.kind =>
-                    {
-                        Some(name)
-                    }
-                    _ => None,
-                };
-                match (name.as_str(), key.as_str(), self) {
-                    ("serde", "skip" | "skip_serializing" | "skip_deserializing", _) => {
-                        return Exposure::Hidden;
-                    }
-                    ("serde", "flatten", _) => exposure = Exposure::Flattened,
-                    ("schema", "ignore", Surface::Schema)
-                    | ("param", "ignore", Surface::Parameters)
-                        if option.len() == 1 || value.is_some_and(|v| v.as_str() == "true") =>
-                    {
-                        return Exposure::Hidden;
-                    }
-                    ("schema", "value_type", Surface::Schema)
-                    | ("param", "value_type", Surface::Parameters)
-                        if value.is_some_and(|v| SCALARS.contains(&v.as_str())) =>
-                    {
-                        exposure = Exposure::Scalar;
-                    }
-                    _ => {}
-                }
-            }
+        let serde = options(tcx, hir, "serde");
+        let helper = if self == Self::Parameters {
+            "param"
+        } else {
+            "schema"
+        };
+        let schema = options(tcx, hir, helper);
+        let value = |o: &HelperOption, accept: &[&str]| {
+            o.value.is_some_and(|v| accept.contains(&v.as_str()))
+        };
+        if serde.iter().any(|o| {
+            matches!(
+                o.key.as_str(),
+                "skip" | "skip_serializing" | "skip_deserializing"
+            )
+        }) || schema
+            .iter()
+            .any(|o| o.key.as_str() == "ignore" && (o.bare || value(o, &["true"])))
+        {
+            Exposure::Hidden
+        } else if serde.iter().any(|o| o.key.as_str() == "flatten") {
+            Exposure::Flattened
+        } else if schema
+            .iter()
+            .any(|o| o.key.as_str() == "value_type" && value(o, SCALARS))
+        {
+            Exposure::Scalar
+        } else {
+            Exposure::Property
         }
-        exposure
     }
 }
 

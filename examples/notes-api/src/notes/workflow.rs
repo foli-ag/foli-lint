@@ -5,11 +5,11 @@ use tokio::sync::RwLock;
 use super::model::{EmptyText, Note};
 
 #[derive(Clone, Default)]
-pub(crate) struct NotesWorkflow {
+pub(crate) struct Notes {
     notes: Arc<RwLock<Vec<Note>>>,
 }
 
-impl NotesWorkflow {
+impl Notes {
     pub async fn create(&self, text: String) -> Result<Note, EmptyText> {
         if text.trim().is_empty() {
             return Err(EmptyText);

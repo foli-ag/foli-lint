@@ -1,5 +1,5 @@
 # HTTP inputs
-- Extract `State(notes): State<NotesWorkflow>`, not `State<AppState>`.
+- Extract `State(notes): State<Notes>`, not `State<AppState>`.
 - Use unaliased `sebs_utoipa_axum::response::Json` both ways. Extract bodies last.
 - Define text-only `CreateNote` in `http/model.rs`: derive `Deserialize, ToSchema`.
 - Require `#[serde(deny_unknown_fields)]`. Justify `foli::http_unknown_fields` per open type.

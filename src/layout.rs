@@ -15,10 +15,8 @@ use std::path::{Path, PathBuf};
 use exceptions::Exceptions;
 use proc_macro2::Span;
 
-pub fn check(root: &Path) -> Result<(), Box<dyn Error>> {
-    let sources = Sources::load(root)?;
-    let findings = sources.layout(root)?;
-    findings.finish("project structure")
+pub fn check(root: &Path, sources: &Sources, config: &toml::Table) -> Result<(), Box<dyn Error>> {
+    sources.layout(root, config)?.finish("project structure")
 }
 
 #[derive(Default)]
@@ -82,8 +80,12 @@ pub(crate) struct Sources {
 }
 
 impl Sources {
-    pub(crate) fn load(root: &Path) -> Result<Self, Box<dyn Error>> {
-        let mut sources = Self::default();
+    /// `roots` are the package-relative entry points that Cargo reports.
+    pub(crate) fn load(root: &Path, roots: &[PathBuf]) -> Result<Self, Box<dyn Error>> {
+        let mut sources = Self {
+            roots: roots.iter().cloned().collect(),
+            ..Self::default()
+        };
         let src = Path::new("src");
         if root.join(src).is_symlink() || !root.join(src).is_dir() {
             return Err(format!(
@@ -93,7 +95,7 @@ impl Sources {
             .into());
         }
         sources.walk(root, src)?;
-        sources.entry_points(root)?;
+        sources.require_entry_points();
         Ok(sources)
     }
 
@@ -149,87 +151,12 @@ impl Sources {
         Ok(())
     }
 
-    fn entry_points(&mut self, root: &Path) -> Result<(), Box<dyn Error>> {
-        let manifest = root.join("Cargo.toml");
-        let cargo = if manifest.try_exists()? {
-            fs::read_to_string(manifest)?
-                .parse::<toml::Table>()
-                .map_err(|e| format!("Cargo.toml: {e}"))?
-        } else {
-            toml::Table::new()
-        };
-        let package = cargo.get("package");
-        let auto = |key| {
-            package
-                .and_then(|p| p.get(key))
-                .and_then(toml::Value::as_bool)
-                != Some(false)
-        };
-        let lib = Path::new("src/lib.rs");
-        let main = Path::new("src/main.rs");
-        if let Some(target) = cargo.get("lib") {
-            self.roots.insert(
-                target
-                    .get("path")
-                    .and_then(toml::Value::as_str)
-                    .map_or_else(|| lib.to_owned(), PathBuf::from),
-            );
-        } else if auto("autolib") && self.files.contains(lib) {
-            self.roots.insert(lib.to_owned());
-        }
-        if auto("autobins") {
-            if self.files.contains(main) {
-                self.roots.insert(main.to_owned());
-            }
-            // Cargo also discovers src/bin/X.rs and src/bin/X/main.rs.
-            // These are entry points for ownership, not layout exceptions.
-            for path in self.syntax.keys() {
-                if let Ok(relative) = path.strip_prefix("src/bin")
-                    && (relative.components().count() == 1
-                        || (relative.components().count() == 2 && relative.ends_with("main.rs")))
-                {
-                    self.roots.insert(path.clone());
-                }
-            }
-        }
-        if let Some(bins) = cargo.get("bin").and_then(toml::Value::as_array) {
-            for bin in bins {
-                if let Some(path) = bin.get("path").and_then(toml::Value::as_str) {
-                    self.roots.insert(PathBuf::from(path));
-                } else if let Some(name) = bin.get("name").and_then(toml::Value::as_str) {
-                    let flat = PathBuf::from(format!("src/bin/{name}.rs"));
-                    let nested = PathBuf::from(format!("src/bin/{name}/main.rs"));
-                    if let Some(found) = [flat, nested].into_iter().find(|p| self.files.contains(p))
-                    {
-                        self.roots.insert(found);
-                    } else if Some(name)
-                        == package
-                            .and_then(|p| p.get("name"))
-                            .and_then(toml::Value::as_str)
-                    {
-                        self.roots.insert(main.to_owned());
-                    } else {
-                        self.problems.structure(
-                            Path::new("Cargo.toml"),
-                            format!("no entry point for binary `{name}`"),
-                            "Set its [[bin]] path to the application entry point.",
-                        );
-                    }
-                }
-            }
-        }
-        self.roots = std::mem::take(&mut self.roots)
-            .into_iter()
-            .map(|p| {
-                p.strip_prefix(".")
-                    .map_or_else(|_| p.clone(), Path::to_owned)
-            })
-            .collect();
-        if self.roots.is_empty() && self.problems.0.is_empty() {
+    fn require_entry_points(&mut self) {
+        if self.roots.is_empty() {
             self.problems.structure(
                 Path::new("Cargo.toml"),
                 "no application entry point",
-                "Provide src/lib.rs or src/main.rs, or configure the target path in Cargo.toml.",
+                "Provide src/lib.rs or src/main.rs, or configure a library or binary in Cargo.toml.",
             );
         }
         for path in &self.roots {
@@ -241,12 +168,11 @@ impl Sources {
                 );
             }
         }
-        Ok(())
     }
 
-    fn layout(&self, root: &Path) -> Result<Findings, Box<dyn Error>> {
+    fn layout(&self, root: &Path, config: &toml::Table) -> Result<Findings, Box<dyn Error>> {
         let mut findings = Findings(self.problems.0.clone());
-        let exceptions = Exceptions::load(root, self, &mut findings)?;
+        let exceptions = Exceptions::load(config, self, &mut findings)?;
         let mut policy = Layout {
             sources: self,
             exceptions,

@@ -1,123 +1,20 @@
-use super::super::store::database_handle;
+use std::collections::{HashMap, HashSet};
+
 use rustc_errors::DiagDecorator;
-use rustc_hir::def::DefKind;
-use rustc_hir::{Item, ItemKind};
-use rustc_lint::{LateContext, LateLintPass, LintContext, declare_tool_lint, impl_lint_pass};
-use rustc_middle::ty::{self, TyCtxt};
-use rustc_span::def_id::{DefId, DefIndex, LOCAL_CRATE};
-
-declare_tool_lint! {
-    pub foli::HANDLER_STATE,
-    Deny,
-    "extracting aggregate application state in an HTTP handler"
-}
-
-pub struct HandlerState {
-    aggregates: Vec<String>,
-}
-
-impl_lint_pass!(HandlerState => [HANDLER_STATE]);
-
-impl HandlerState {
-    pub fn new(paths: &str) -> Self {
-        Self {
-            aggregates: paths.split(',').map(String::from).collect(),
-        }
-    }
-
-    // Use the defining crate and module, never the pretty-printer's visible re-export.
-    fn path(tcx: TyCtxt<'_>, id: DefId) -> String {
-        format!(
-            "{}{}",
-            tcx.crate_name(id.krate),
-            tcx.def_path(id).to_string_no_crate_verbose()
-        )
-    }
-
-    fn is_defined(tcx: TyCtxt<'_>, aggregate: &str) -> bool {
-        let matches = |id| {
-            Self::path(tcx, id) == aggregate
-                && matches!(
-                    tcx.def_kind(id),
-                    DefKind::Struct | DefKind::Enum | DefKind::Union
-                )
-        };
-        let name = aggregate.split("::").next().unwrap_or_default();
-        tcx.hir_crate_items(())
-            .definitions()
-            .any(|id| matches(id.to_def_id()))
-            || tcx
-                .crates(())
-                .iter()
-                .filter(|&&krate| krate != LOCAL_CRATE && tcx.crate_name(krate).as_str() == name)
-                .any(|&krate| {
-                    (0..tcx.num_extern_def_ids(krate)).any(|index| {
-                        matches(DefId {
-                            krate,
-                            index: DefIndex::from_usize(index),
-                        })
-                    })
-                })
-    }
-}
-
-impl<'tcx> LateLintPass<'tcx> for HandlerState {
-    fn check_crate(&mut self, cx: &LateContext<'tcx>) {
-        let local = cx.tcx.crate_name(LOCAL_CRATE);
-        let bins = std::env::var("FOLI_LINT_BINS").unwrap_or_default();
-        for aggregate in &self.aggregates {
-            // Other targets cannot see a binary's types; that binary's own check validates them.
-            let name = aggregate.split("::").next().unwrap_or_default();
-            let other_bin = name != local.as_str() && bins.split(',').any(|bin| bin == name);
-            if !other_bin && !Self::is_defined(cx.tcx, aggregate) {
-                cx.tcx
-                    .dcx()
-                    .struct_err(format!("aggregate `{aggregate}` is not defined in this target or its dependencies"))
-                    .with_help("pass the defining crate and module path of a struct, enum or union, not a re-export or alias")
-                    .emit();
-            }
-        }
-    }
-
-    fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx Item<'tcx>) {
-        let ItemKind::Fn { sig, .. } = item.kind else {
-            return;
-        };
-        let tcx = cx.tcx;
-        let id = item.owner_id.to_def_id();
-        if !Self::path(tcx, tcx.parent(id)).ends_with("::http::handler") {
-            return;
-        }
-
-        let signature = tcx.fn_sig(id).instantiate_identity();
-        let signature = tcx
-            .try_normalize_erasing_regions(cx.typing_env(), signature)
-            .unwrap_or_else(|_| signature.skip_normalization());
-        for (input, ty) in sig.decl.inputs.iter().zip(signature.skip_binder().inputs()) {
-            if let ty::Adt(extractor, args) = ty.kind()
-                && !extractor.did().is_local()
-                && Self::path(tcx, extractor.did()) == "axum::extract::state::State"
-                && let Some(state) = args.first().and_then(|arg| arg.as_type())
-                && let ty::Adt(inner, _) = state.kind()
-                && let path = Self::path(tcx, inner.did())
-                && self.aggregates.contains(&path)
-            {
-                cx.emit_span_lint(HANDLER_STATE, input.span, DiagDecorator(|diag| {
-                    diag.primary_message(format!("handler extracts aggregate application state `{path}`"));
-                    diag.help("extract the specific dependency (for example, `State<Sessions>`) and implement `FromRef` for it");
-                }));
-            }
-        }
-    }
-}
-
 use rustc_hir::{
-    self as hir, Expr, ExprKind, FnRetTy, HirId, QPath,
+    self as hir, Expr, ExprKind, FnRetTy, HirId, Item, ItemKind, QPath,
+    def::DefKind,
     intravisit::{self, Visitor},
 };
-use rustc_middle::ty::Ty;
-use rustc_span::{FileName, Span, def_id::LocalDefId};
-use std::collections::{HashMap, HashSet};
+use rustc_lint::{LateContext, LateLintPass, LintContext, declare_tool_lint, impl_lint_pass};
+use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_span::{
+    FileName, Span,
+    def_id::{DefId, LocalDefId},
+};
+
+use super::super::resolve::{callee, declared_ty, path};
+use super::super::store::database_handle;
 
 declare_tool_lint! { pub foli::HANDLER_LOCATION, Deny, "operation defined outside its feature handler module" }
 declare_tool_lint! { pub foli::HTTP_PERSISTENCE, Deny, "access to persistence from a feature HTTP module" }
@@ -147,10 +44,6 @@ impl_lint_pass!(Handlers => [
     super::model::HTTP_WRITE_ONLY_INPUT, super::model::HTTP_UNKNOWN_FIELDS, super::model::HTTP_UNTAGGED_OUTCOME,
 ]);
 
-pub(super) fn path(tcx: TyCtxt<'_>, id: DefId) -> String {
-    HandlerState::path(tcx, id)
-}
-
 pub(super) fn adt_path(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<String> {
     ty.ty_adt_def().map(|adt| path(tcx, adt.did()))
 }
@@ -163,17 +56,6 @@ pub(super) fn feature(module: &str) -> Option<&str> {
         .split_once("::http::")
         .map(|(root, _)| root)
         .or_else(|| module.strip_suffix("::http"))
-}
-
-fn called(cx: &LateContext<'_>, expr: &Expr<'_>) -> Option<DefId> {
-    match expr.kind {
-        ExprKind::MethodCall(..) => cx.typeck_results().type_dependent_def_id(expr.hir_id),
-        ExprKind::Call(callee, _) => match cx.typeck_results().expr_ty(callee).kind() {
-            ty::FnDef(id, _) => Some(id),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 // Use the expanded Axum registration, including the MethodRouter::on calls emitted by
@@ -206,7 +88,7 @@ impl Handlers {
             path(tcx, parent) == "axum::routing::method_routing"
         } else {
             tcx.inherent_impl_of_assoc(id).is_some_and(|imp| {
-                adt_path(tcx, tcx.type_of(imp).instantiate_identity().skip_norm_wip()).as_deref()
+                adt_path(tcx, declared_ty(tcx, imp)).as_deref()
                     == Some("axum::routing::method_routing::MethodRouter")
             })
         };
@@ -398,7 +280,7 @@ fn persistence_call<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>, id: De
     let Some(imp) = tcx.inherent_impl_of_assoc(id) else {
         return false;
     };
-    let receiver = tcx.type_of(imp).instantiate_identity().skip_norm_wip();
+    let receiver = declared_ty(tcx, imp);
     (database_handle(tcx, receiver)
         && matches!(
             tcx.item_name(id).as_str(),
@@ -462,7 +344,7 @@ impl<'tcx> LateLintPass<'tcx> for Handlers {
             return;
         }
         let scope = path(cx.tcx, expr.hir_id.owner.to_def_id());
-        let callee = called(cx, expr);
+        let callee = callee(cx, expr);
         if let Some(id) = callee {
             self.registration(cx, expr, id, &scope);
             self.admission.observe(cx.tcx, id, expr);

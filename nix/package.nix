@@ -19,15 +19,16 @@
           (root + "/src")
         ];
       };
+    version = manifest: (pkgs.lib.importTOML manifest).package.version;
     driver = (platform nightly).buildRustPackage {
       pname = "foli-lint-driver";
-      version = "0.1.0";
+      version = version ../driver/Cargo.toml;
       src = source ../driver;
       cargoLock.lockFile = ../driver/Cargo.lock;
     };
     launcher = (platform stable).buildRustPackage {
       pname = "cargo-foli-lint";
-      version = "0.1.0";
+      version = version ../Cargo.toml;
       src = source ../.;
       cargoLock.lockFile = ../Cargo.lock;
       nativeBuildInputs = [pkgs.makeWrapper];
@@ -38,7 +39,19 @@
       '';
       meta.mainProgram = "cargo-foli-lint";
     };
+    lint = package:
+      package.overrideAttrs {
+        name = "${package.pname}-lint";
+        buildPhase = ''
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- --deny warnings
+        '';
+        doCheck = false;
+        installPhase = "touch $out";
+      };
   in {
     packages.default = launcher;
+    checks.launcher-lint = lint launcher;
+    checks.driver-lint = lint driver;
   };
 }

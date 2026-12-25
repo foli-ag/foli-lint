@@ -1,5 +1,5 @@
 # Feature layout
-- Declare `mod notes;` for `src/notes/mod.rs`; re-export `NotesWorkflow` and `routes` there.
+- Declare `mod notes;` for `src/notes/mod.rs`; re-export `Notes` and `routes` there.
 - Give each snake_case subfeature a `mod.rs` and a role, e.g. `revisions/store.rs`.
 - Pair `http/handler.rs` and `http/router.rs` in `http/mod.rs`.
 - Reserve `notes/router.rs` for composing child routers.

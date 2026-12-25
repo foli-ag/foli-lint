@@ -44,7 +44,7 @@ impl Group {
                 error::HTTP_ERROR_LOCATION,
                 http::handler::HANDLER_LOCATION,
                 http::handler::HTTP_PERSISTENCE,
-                http::handler::HANDLER_STATE,
+                http::state::HANDLER_STATE,
                 http::handler::HANDLER_WORKFLOW_CONSTRUCTION,
                 http::extractor::EXTRACTOR_LOCATION,
                 http::extractor::EXTRACTOR_STATE,
@@ -74,7 +74,6 @@ impl Group {
         Self {
             name: "pedantic",
             lints: &[
-                store::STORE_QUERY_MODEL,
                 model::SPLIT_QUERY_RESPONSE_MODEL,
                 model::MODEL_EXPLICIT_PROJECTION,
                 model::MODEL_HIDDEN_FIELDS,
@@ -107,10 +106,11 @@ impl Group {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustc_lint::Level;
     use std::collections::BTreeSet;
 
     #[test]
-    fn every_registered_lint_has_one_group() {
+    fn every_lint_that_accepts_an_override_has_one_group() {
         rustc_span::create_default_session_globals_then(|| {
             let mut store = LintStore::new();
             crate::lints::register(&mut store, "");
@@ -130,7 +130,10 @@ mod tests {
                     );
                 }
             }
-            assert!(ungrouped.is_empty(), "missing groups: {ungrouped:?}");
+            // Forbid rejects a direct override; staying out of the groups stops an indirect one.
+            let forbidden = crate::lints::store::STORE_QUERY_MODEL;
+            assert_eq!(forbidden.default_level, Level::Forbid);
+            assert_eq!(ungrouped, BTreeSet::from([forbidden.name_lower()]));
         });
     }
 }

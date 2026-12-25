@@ -11,7 +11,8 @@ use rustc_lint::{
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_span::{Span, def_id::LocalDefId};
 
-use super::super::open_api::{Operation, Registration, adt, inherent, literal, path, signature};
+use super::super::open_api::{Operation, Registration, adt, inherent, literal, signature};
+use super::super::resolve::{module, path};
 
 declare_tool_lint! { pub foli::ROUTER_REGISTRATION, Deny, "bypassing the owning feature's OpenAPI registration adapter" }
 declare_tool_lint! { pub foli::ROUTER_COMPOSITION, Deny, "separating routes from their OpenAPI document before assembly" }
@@ -57,11 +58,6 @@ fn owner(tcx: TyCtxt<'_>, expr: &Expr<'_>) -> Option<LocalDefId> {
             Node::ImplItem(i) => Some(i.owner_id.def_id),
             _ => None,
         })
-}
-
-fn module(tcx: TyCtxt<'_>, id: LocalDefId) -> String {
-    tcx.def_path(tcx.parent_module_from_def_id(id).to_def_id())
-        .to_string_no_crate_verbose()
 }
 
 impl<'tcx> LateLintPass<'tcx> for Routers {
@@ -257,8 +253,7 @@ impl<'tcx> LateLintPass<'tcx> for Routers {
         if !here.ends_with("::router") || (here == "::router" && name != "route") {
             return;
         }
-        if (conversion || matches!(name, "split_for_parts" | "into_openapi")) && !tcx.sess.opts.test
-        {
+        if conversion || matches!(name, "split_for_parts" | "into_openapi") {
             cx.emit_span_lint(ROUTER_COMPOSITION,expr.span,DiagDecorator(|d|{
                 d.primary_message("router separates live routes from their OpenAPI document before assembly");
                 d.help("return OpenApiRouter<S> intact and call split_for_parts() after merging branches in src/router.rs");

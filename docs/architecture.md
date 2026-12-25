@@ -43,7 +43,7 @@ No `-p` is needed unless that manifest belongs to a workspace with several packa
 
 **Source checks** run every time, even when Cargo has nothing to rebuild. The launcher parses Rust files under `src/` with `syn`. It checks [the layout](structure.md) and [workflow declarations](workflow.md), including undeclared files and disabled `cfg` branches. It doesn’t expand macros or work out which branches can compile together.
 
-**Compiler checks** run through `foli-lint-driver`, which wraps rustc during `cargo check`. The driver enables the lints for the selected package’s library and binary targets. Dependencies and build scripts don’t get the lints. Each invocation sees one crate, so it can resolve a method call but can’t follow every call across a workspace.
+**Compiler checks** run through `foli-lint-driver`, which wraps rustc during `cargo check`. The driver enables the lints for the selected package’s library and binary targets. Tests, dependencies, and build scripts don’t get the lints. Each invocation sees one crate, so it can resolve a method call but can’t follow every call across a workspace.
 
 The launcher still starts the compiler after a source finding. If Rust can’t compile the app, fix those errors and rerun the command to get the remaining findings. A source error gives exit status 1. Otherwise the launcher returns Cargo’s status. Warnings alone don’t fail the run.
 

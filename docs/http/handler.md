@@ -11,14 +11,14 @@ use sebs_problem::Problem;
 use sebs_utoipa_axum::response::{Created, Json};
 
 use super::{error::CreateNoteError, model::CreateNote};
-use crate::notes::{NotesWorkflow, model::Note};
+use crate::notes::{Notes, model::Note};
 
 /// Create a note
 ///
 /// The server assigns an ID and keeps the note in memory until it restarts.
 #[utoipa::path(post, path = "/notes")]
 pub(crate) async fn create_note(
-    State(notes): State<NotesWorkflow>,
+    State(notes): State<Notes>,
     Json(input): Json<CreateNote>,
 ) -> Result<Created<Json<Note>>, Problem<CreateNoteError>> {
     let note = notes
@@ -35,17 +35,17 @@ Define the operation in the feature’s `http/handler.rs` and [register it](rout
 
 ## Extract the workflow
 
-If a handler takes `State<AppState>` just to call `state.notes.create(...)`, ask for `State<NotesWorkflow>` instead. Tell Axum how to get it in `src/state.rs`:
+If a handler takes `State<AppState>` just to call `state.notes.create(...)`, ask for `State<Notes>` instead. Tell Axum how to get it in `src/state.rs`:
 
 ```rust
-impl FromRef<AppState> for NotesWorkflow {
+impl FromRef<AppState> for Notes {
     fn from_ref(state: &AppState) -> Self {
         state.notes.clone()
     }
 }
 ```
 
-Build the workflow when you create the application state. In the notes example, cloning the workflow shares the same list across requests. Calling `NotesWorkflow::default()` inside the handler would start each request with an empty list.
+Build the workflow when you create the application state. In the notes example, cloning the workflow shares the same list across requests. Calling `Notes::default()` inside the handler would start each request with an empty list.
 
 You can extract several dependencies, pass one to a helper, or request an optional provider like `State<Option<Federation>>`. The [aggregate state check](../architecture.md#application-state) uses the types in `foli-lint.toml`, not the spelling of `AppState`.
 

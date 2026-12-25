@@ -36,6 +36,7 @@ impl rustc_driver::Callbacks for Callbacks {
             // A workspace dependency can become the primary package on the next run.
             for key in [
                 "FOLI_LINT_PACKAGE",
+                "FOLI_LINT_VERSION",
                 "FOLI_LINT_AGGREGATES",
                 "FOLI_LINT_BINS",
             ] {
@@ -71,11 +72,20 @@ impl rustc_driver::Callbacks for Callbacks {
     }
 }
 
+// Cargo uses an explicit cfg instead of --test for targets with harness = false.
+fn test_build(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| matches!(arg.as_str(), "--test" | "--cfg=test"))
+        || args.windows(2).any(|pair| pair == ["--cfg", "test"])
+}
+
 fn main() -> ExitCode {
     // Cargo passes the wrapped rustc as argv[1]. Keep it as rustc's argv[0].
     let mut args: Vec<_> = env::args().skip(1).collect();
     let selected = env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
         && env::var_os("CARGO_PKG_NAME") == env::var_os("FOLI_LINT_PACKAGE")
+        // Tests may reach across layers to set up their data.
+        && !test_build(&args)
         && (env::var_os("CARGO_BIN_NAME").is_some()
             || args.windows(2).any(|pair| {
                 pair[0] == "--crate-type"
@@ -85,10 +95,18 @@ fn main() -> ExitCode {
                     )
             }));
     let aggregates = if selected {
+        let version = env!("CARGO_PKG_VERSION");
+        if env::var("FOLI_LINT_VERSION").as_deref() != Ok(version) {
+            eprintln!(
+                "foli-lint-driver {version} needs cargo-foli-lint {version}; install the same version of both"
+            );
+            return ExitCode::FAILURE;
+        }
         let Ok(aggregates) = env::var("FOLI_LINT_AGGREGATES") else {
             eprintln!("foli-lint-driver: missing FOLI_LINT_AGGREGATES; run cargo foli-lint");
             return ExitCode::FAILURE;
         };
+        rustc_driver::install_ice_hook(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues"), |_| ());
         // Register the tool only for this application invocation. In particular,
         // do not pass these nightly options to dependencies through RUSTFLAGS.
         args.extend(
@@ -97,6 +115,8 @@ fn main() -> ExitCode {
                 "--check-cfg=cfg(foli_lint)",
                 "-Zcrate-attr=feature(register_tool)",
                 "-Zcrate-attr=register_tool(foli)",
+                // Cargo's [lints] flags can lower even a default Forbid.
+                "-Ffoli::store_query_model",
             ]
             .map(String::from),
         );
@@ -112,4 +132,17 @@ fn main() -> ExitCode {
     rustc_driver::catch_with_exit_code(|| {
         rustc_driver::compiler_entrypoint(&args, &mut Callbacks { aggregates })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_build;
+
+    #[test]
+    fn recognizes_both_test_harness_modes_but_not_a_feature_named_test() {
+        assert!(test_build(&["--test".into()]));
+        assert!(test_build(&["--cfg".into(), "test".into()]));
+        assert!(test_build(&["--cfg=test".into()]));
+        assert!(!test_build(&["--cfg".into(), "feature=\"test\"".into()]));
+    }
 }

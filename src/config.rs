@@ -10,9 +10,20 @@ pub(crate) fn load(root: &Path) -> Result<toml::Table, Box<dyn Error>> {
     if !path.try_exists()? {
         return Ok(toml::Table::new());
     }
-    let table = fs::read_to_string(path)?
-        .parse()
-        .map_err(|e| format!("{FILE}: {e}"))?;
+    Ok(parse(&fs::read_to_string(path)?)?)
+}
+
+fn parse(text: &str) -> Result<toml::Table, String> {
+    let table: toml::Table = text.parse().map_err(|e| format!("{FILE}: {e}"))?;
+    // A misspelled key would otherwise turn its checks off without a word.
+    if let Some(key) = table
+        .keys()
+        .find(|key| !matches!(key.as_str(), "aggregates" | "structure"))
+    {
+        return Err(format!(
+            "{FILE}: unknown key `{key}`; expected `aggregates` or `structure`"
+        ));
+    }
     Ok(table)
 }
 
@@ -43,19 +54,23 @@ fn is_defining_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::aggregates;
+    use super::{aggregates, parse};
+
+    #[test]
+    fn misspelled_keys_are_errors() {
+        assert!(parse("aggregates = []\n[[structure.exceptions]]").is_ok());
+        let error = parse("aggregate = ['a::B']").unwrap_err();
+        assert!(error.contains("unknown key `aggregate`"), "{error}");
+    }
 
     #[test]
     fn aggregates_are_optional_defining_paths() {
-        let parse = |text: &str| {
-            let config = text.parse().unwrap();
-            aggregates(&config).map(|paths| paths.join(","))
-        };
-        assert_eq!(parse("").unwrap(), "");
-        assert_eq!(parse("aggregates = ['a::B', 'a::C']").unwrap(), "a::B,a::C");
+        let read = |text: &str| aggregates(&parse(text).unwrap()).map(|paths| paths.join(","));
+        assert_eq!(read("").unwrap(), "");
+        assert_eq!(read("aggregates = ['a::B', 'a::C']").unwrap(), "a::B,a::C");
         for invalid in ["'a::B'", "['AppState']", "['a::B,c::D']", "['a::']", "[1]"] {
             assert!(
-                parse(&format!("aggregates = {invalid}")).is_err(),
+                read(&format!("aggregates = {invalid}")).is_err(),
                 "{invalid}"
             );
         }

@@ -3,4 +3,4 @@ mod model;
 mod workflow;
 
 pub(crate) use http::routes;
-pub(crate) use workflow::NotesWorkflow;
+pub(crate) use workflow::Notes;

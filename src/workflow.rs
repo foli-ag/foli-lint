@@ -15,9 +15,8 @@ mod tests;
 const MULTIPLE: &str = "multiple_workflows";
 const MISSING: &str = "missing_workflow";
 
-pub fn check(root: &Path) -> Result<(), Box<dyn Error>> {
-    let sources = Sources::load(root)?;
-    inspect(&sources).finish("workflow")?;
+pub fn check(sources: &Sources) -> Result<(), Box<dyn Error>> {
+    inspect(sources).finish("workflow")?;
     sources.require_syntax()
 }
 

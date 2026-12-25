@@ -2,6 +2,7 @@
 /target/
 /driver/target/
 /examples/notes-api/target/
+/tests/rules/target/
 /result
 /site/
 /.cache/

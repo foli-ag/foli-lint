@@ -1,8 +1,7 @@
 //! Model boundaries and evidence for shared SQL/HTTP projections.
 use std::collections::{HashMap, HashSet};
 
-use rustc_ast::{LitKind, MetaItemKind};
-use rustc_attr_ir::{AttrArgs, Attribute};
+use rustc_ast::LitKind;
 use rustc_errors::DiagDecorator;
 use rustc_hir as hir;
 use rustc_hir::def::{DefKind, Res};
@@ -12,6 +11,8 @@ use rustc_lint::{
 };
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::{Span, Symbol, def_id::DefId};
+
+use super::resolve::{adt, callee, declared_ty, module, options, path, signature};
 
 declare_tool_lint! { pub foli::MODEL_SERDE_IMPLEMENTATION, Deny, "misplaced handwritten model serialization" }
 declare_tool_lint! { pub foli::MODEL_SQLX_IMPLEMENTATION, Deny, "misplaced handwritten model database mapping" }
@@ -247,20 +248,6 @@ pub fn register(store: &mut LintStore) {
     store.register_late_lint_pass(Box::new(|_| Box::<Models>::default()));
 }
 
-fn path(tcx: TyCtxt<'_>, id: DefId) -> String {
-    format!(
-        "{}{}",
-        tcx.crate_name(id.krate),
-        tcx.def_path(id).to_string_no_crate_verbose()
-    )
-}
-fn module(tcx: TyCtxt<'_>, id: DefId) -> String {
-    let Some(local) = id.as_local() else {
-        return String::new();
-    };
-    tcx.def_path(tcx.parent_module_from_def_id(local).to_def_id())
-        .to_string_no_crate_verbose()
-}
 fn excluded(m: &str) -> bool {
     m.split("::")
         .any(|s| matches!(s, "test" | "tests" | "fixtures" | "cli"))
@@ -275,31 +262,23 @@ fn model(m: &str) -> Option<&str> {
         && (rest.is_empty() || rest.starts_with("::")))
     .then_some(parent)
 }
-fn adt(ty: Ty<'_>) -> Option<DefId> {
-    ty.peel_refs().ty_adt_def().map(|d| d.did())
-}
 fn resolve(tcx: TyCtxt<'_>, id: DefId) -> DefId {
     if tcx.def_kind(id) == DefKind::TyAlias {
-        adt(tcx.type_of(id).instantiate_identity().skip_normalization()).unwrap_or(id)
+        adt(declared_ty(tcx, id)).unwrap_or(id)
     } else {
         id
     }
 }
 fn handle(tcx: TyCtxt<'_>, id: DefId) -> bool {
-    !id.is_local()
-        && matches!(
-            path(tcx, id).as_str(),
-            "sqlx_postgres::connection::PgConnection"
-                | "sqlx_mysql::connection::MySqlConnection"
-                | "sqlx_sqlite::connection::SqliteConnection"
-                | "sqlx_core::any::connection::AnyConnection"
-                | "sqlx_core::transaction::Transaction"
-                | "sqlx_core::pool::Pool"
-                | "sqlx_core::pool::connection::PoolConnection"
-                | "sqlx_core::connection::Connection"
-                | "sqlx_core::executor::Executor"
-                | "sqlx_core::acquire::Acquire"
-        )
+    super::store::handle(tcx, id)
+        || !id.is_local()
+            && matches!(
+                path(tcx, id).as_str(),
+                "sqlx_core::pool::Pool"
+                    | "sqlx_core::connection::Connection"
+                    | "sqlx_core::executor::Executor"
+                    | "sqlx_core::acquire::Acquire"
+            )
 }
 fn store(tcx: TyCtxt<'_>, id: DefId) -> bool {
     if !id.is_local()
@@ -308,13 +287,9 @@ fn store(tcx: TyCtxt<'_>, id: DefId) -> bool {
     {
         return false;
     }
-    tcx.adt_def(id).all_fields().any(|f| {
-        let ty = tcx
-            .type_of(f.did)
-            .instantiate_identity()
-            .skip_normalization();
-        adt(ty).is_some_and(|id| handle(tcx, id))
-    })
+    tcx.adt_def(id)
+        .all_fields()
+        .any(|f| adt(declared_ty(tcx, f.did)).is_some_and(|id| handle(tcx, id)))
 }
 fn orchestration(tcx: TyCtxt<'_>, id: DefId) -> bool {
     if !id.is_local() {
@@ -359,7 +334,7 @@ fn clock(tcx: TyCtxt<'_>, id: DefId) -> bool {
         return false;
     }
     tcx.inherent_impl_of_assoc(id)
-        .and_then(|imp| adt(tcx.type_of(imp).instantiate_identity().skip_normalization()))
+        .and_then(|imp| adt(declared_ty(tcx, imp)))
         .is_some_and(|d| {
             matches!(
                 path(tcx, d).as_str(),
@@ -411,38 +386,13 @@ fn integration(cx: &LateContext<'_>, owner: &str, here: &str, role: &str, id: De
         diag.help(format!("move this code to `src/{}/model/{role}.rs`; leave the type and derives in `model/mod.rs`",owner.trim_start_matches("::").replace("::","/")));
     }));
 }
+// Never sent to a client. `skip_serializing_if` still sends the value it has.
 fn hidden(tcx: TyCtxt<'_>, field: DefId) -> bool {
-    let Some(id) = field.as_local() else {
-        return false;
-    };
-    tcx.hir_attrs(tcx.local_def_id_to_hir_id(id))
-        .iter()
-        .any(|a| {
-            let Attribute::DeriveHelper(attr) = a else {
-                return false;
-            };
-            let AttrArgs::Delimited(args) = &attr.args else {
-                return false;
-            };
-            attr.path.segments.as_ref() == [Symbol::intern("serde")]
-                && MetaItemKind::list_from_tokens(args.tokens.clone()).is_some_and(|items| {
-                    items.iter().any(|i| {
-                        i.is_word()
-                            && (i.has_name(Symbol::intern("skip"))
-                                || i.has_name(Symbol::intern("skip_serializing")))
-                    })
-                })
-        })
-}
-fn callee(cx: &LateContext<'_>, expr: &Expr<'_>) -> Option<DefId> {
-    match expr.kind {
-        ExprKind::Call(f, _) => match cx.typeck_results().expr_ty(f).kind() {
-            ty::FnDef(id, _) => Some(id),
-            _ => None,
-        },
-        ExprKind::MethodCall(..) => cx.typeck_results().type_dependent_def_id(expr.hir_id),
-        _ => None,
-    }
+    field.as_local().is_some_and(|id| {
+        options(tcx, tcx.local_def_id_to_hir_id(id), "serde")
+            .iter()
+            .any(|o| o.bare && matches!(o.key.as_str(), "skip" | "skip_serializing"))
+    })
 }
 fn sql_literal(arg: &Expr<'_>) -> Option<Symbol> {
     match arg.peel_blocks().kind {
@@ -457,30 +407,17 @@ fn sql_literal(arg: &Expr<'_>) -> Option<Symbol> {
 
 impl Models {
     fn callback_attributes(&mut self, tcx: TyCtxt<'_>, id: hir::HirId) {
-        for attr in tcx.hir_attrs(id) {
-            let Attribute::DeriveHelper(attr) = attr else {
-                continue;
-            };
-            let AttrArgs::Delimited(args) = &attr.args else {
-                continue;
-            };
-            let Some(items) = MetaItemKind::list_from_tokens(args.tokens.clone()) else {
-                continue;
-            };
-            for item in items {
-                let Some(meta) = item.meta_item() else {
-                    continue;
-                };
-                let Some(name) = meta.ident() else { continue };
-                let role = match (attr.path.segments.as_ref(), name.name.as_str()) {
-                    (
-                        [key],
-                        "serialize_with" | "deserialize_with" | "with" | "skip_serializing_if",
-                    ) if key.as_str() == "serde" => "serde",
-                    ([key], "schema_with") if key.as_str() == "schema" => "utoipa",
-                    _ => continue,
-                };
-                self.callbacks.push((meta.span, role));
+        for option in options(tcx, id, "serde") {
+            if matches!(
+                option.key.as_str(),
+                "serialize_with" | "deserialize_with" | "with" | "skip_serializing_if"
+            ) {
+                self.callbacks.push((option.span, "serde"));
+            }
+        }
+        for option in options(tcx, id, "schema") {
+            if option.key.as_str() == "schema_with" {
+                self.callbacks.push((option.span, "utoipa"));
             }
         }
     }
@@ -686,7 +623,7 @@ impl Models {
         let result = adt(cx.typeck_results().expr_ty(expr));
         let imp = tcx
             .impl_of_assoc(id)
-            .and_then(|imp| adt(tcx.type_of(imp).instantiate_identity().skip_normalization()));
+            .and_then(|imp| adt(declared_ty(tcx, imp)));
         if p.starts_with("sqlx_core::query::")
             || p.starts_with("sqlx_core::query_as::")
             || p.starts_with("sqlx_core::query_scalar::")
@@ -712,7 +649,7 @@ impl Models {
 
 impl<'tcx> LateLintPass<'tcx> for Models {
     fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx hir::Item<'tcx>) {
-        if cx.tcx.sess.opts.test || item.span.from_expansion() {
+        if item.span.from_expansion() {
             return;
         }
         let tcx = cx.tcx;
@@ -760,12 +697,7 @@ impl<'tcx> LateLintPass<'tcx> for Models {
             return;
         };
         if here.ends_with("::http::handler") && sig.header.is_async() {
-            let output = tcx
-                .fn_sig(id)
-                .instantiate_identity()
-                .skip_normalization()
-                .skip_binder()
-                .output();
+            let output = signature(tcx, id).output();
             self.response(
                 tcx,
                 tcx.get_impl_future_output_ty(output).unwrap_or(output),
@@ -791,8 +723,7 @@ impl<'tcx> LateLintPass<'tcx> for Models {
     }
 
     fn check_trait_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx hir::TraitItem<'tcx>) {
-        if !cx.tcx.sess.opts.test
-            && !item.span.from_expansion()
+        if !item.span.from_expansion()
             && let hir::TraitItemKind::Fn(sig, _) = item.kind
             && sig.header.is_async()
             && model(&module(cx.tcx, item.owner_id.to_def_id())).is_some()
@@ -804,8 +735,7 @@ impl<'tcx> LateLintPass<'tcx> for Models {
     fn check_impl_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx hir::ImplItem<'tcx>) {
         let tcx = cx.tcx;
         let id = item.owner_id.to_def_id();
-        if !tcx.sess.opts.test
-            && !item.span.from_expansion()
+        if !item.span.from_expansion()
             && let hir::ImplItemKind::Fn(sig, _) = item.kind
             && sig.header.is_async()
             && model(&module(tcx, id)).is_some()
@@ -817,8 +747,7 @@ impl<'tcx> LateLintPass<'tcx> for Models {
 
     fn check_path(&mut self, cx: &LateContext<'tcx>, p: &hir::Path<'tcx>, hir_id: hir::HirId) {
         let tcx = cx.tcx;
-        if tcx.sess.opts.test
-            || p.span.from_expansion()
+        if p.span.from_expansion()
             || tcx.def_kind(hir_id.owner) == DefKind::Use
             || model(&module(tcx, hir_id.owner.to_def_id())).is_none()
         {
@@ -835,15 +764,13 @@ impl<'tcx> LateLintPass<'tcx> for Models {
 
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) {
         let tcx = cx.tcx;
-        if tcx.sess.opts.test
-            || !matches!(
-                expr.kind,
-                ExprKind::Struct(..)
-                    | ExprKind::Call(..)
-                    | ExprKind::MethodCall(..)
-                    | ExprKind::Closure(..)
-            )
-        {
+        if !matches!(
+            expr.kind,
+            ExprKind::Struct(..)
+                | ExprKind::Call(..)
+                | ExprKind::MethodCall(..)
+                | ExprKind::Closure(..)
+        ) {
             return;
         }
         let here = module(tcx, expr.hir_id.owner.to_def_id());

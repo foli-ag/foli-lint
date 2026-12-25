@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use rustc_ast::{token::TokenKind, tokenstream::TokenTree};
-use rustc_attr_ir::{AttrArgs, Attribute, AttributeKind, lint::LintCheckKind};
+use rustc_attr_ir::{Attribute, AttributeKind, lint::LintCheckKind};
 use rustc_errors::DiagDecorator;
 use rustc_hir::{ExprKind, HirId, ItemKind, def::DefKind};
 use rustc_lint::declare_tool_lint;
@@ -11,7 +10,8 @@ use rustc_span::{
     def_id::{DefId, LocalDefId},
 };
 
-use super::handler::{AXUM_JSON, JSON, Operation, adt_path, feature, path};
+use super::super::resolve::{declared_ty, options, path};
+use super::handler::{AXUM_JSON, JSON, Operation, adt_path, feature};
 
 declare_tool_lint! { pub foli::HTTP_MODEL_LOCATION, Deny, "HTTP payload declared outside the model module" }
 declare_tool_lint! { pub foli::HTTP_TYPED_INPUT, Deny, "request without a typed input contract" }
@@ -79,7 +79,7 @@ impl Models {
             let trait_ref = tcx
                 .impl_trait_ref(id)
                 .instantiate_identity()
-                .skip_norm_wip();
+                .skip_normalization();
             let Some(local) = trait_ref
                 .self_ty()
                 .ty_adt_def()
@@ -241,7 +241,8 @@ impl Models {
                     opaque = Self::default().response(tcx, body, stack);
                 } else {
                     for field in def.all_fields() {
-                        opaque |= self.response(tcx, field.ty(tcx, args).skip_norm_wip(), stack);
+                        opaque |=
+                            self.response(tcx, field.ty(tcx, args).skip_normalization(), stack);
                     }
                 }
             }
@@ -303,7 +304,7 @@ impl Models {
                 for field in &variant.fields {
                     let fh = tcx.local_def_id_to_hir_id(field.did.expect_local());
                     if role.reachable(tcx, fh) {
-                        self.payload(tcx, field.ty(tcx, args).skip_norm_wip(), role, stack);
+                        self.payload(tcx, field.ty(tcx, args).skip_normalization(), role, stack);
                     }
                 }
             }
@@ -358,8 +359,13 @@ impl Models {
                 && object
                 && !flag(tcx, hir, "serde", "transparent")
                 && !flag(tcx, hir, "serde", "deny_unknown_fields");
-            exceptions(tcx, hir, open);
-            if open {
+            let excused = exceptions(tcx, hir, open);
+            let level = tcx.lint_level_spec_at_node(HTTP_UNKNOWN_FIELDS, hir);
+            if open && !excused && (level.is_allow() || level.is_expect()) {
+                // A group or an outer module allows it, where no reason is checked.
+                tcx.dcx().struct_span_err(tcx.def_span(id), format!("`{}` accepts unknown fields without its own `foli::http_unknown_fields` exception", tcx.item_name(id)))
+                    .with_help("add `#[serde(deny_unknown_fields)]`, or allow `foli::http_unknown_fields` on this type with a protocol reason").emit();
+            } else if open {
                 tcx.emit_node_span_lint(HTTP_UNKNOWN_FIELDS, hir, tcx.def_span(id), DiagDecorator(|diag| {
                     diag.primary_message(format!("JSON request `{}` does not reject unknown fields", tcx.item_name(id)));
                     diag.help("add `#[serde(deny_unknown_fields)]`; for an intentionally open protocol or custom deserializer verify behavior and document a type-level exception with a reason");
@@ -382,11 +388,7 @@ impl Models {
                         let [field] = v.fields.raw.as_slice() else {
                             return false;
                         };
-                        let ty = tcx
-                            .type_of(field.did)
-                            .instantiate_identity()
-                            .skip_norm_wip();
-                        ty.ty_adt_def().is_some_and(|d| {
+                        declared_ty(tcx, field.did).ty_adt_def().is_some_and(|d| {
                             d.is_struct()
                                 && d.non_enum_variant().ctor.is_none()
                                 && d.did().as_local().is_some_and(|id| {
@@ -414,9 +416,9 @@ impl Models {
                 let serialized = self.serialized.contains(&local) && response.reachable(tcx, vh);
                 for field in &variant.fields {
                     let fh = tcx.local_def_id_to_hir_id(field.did.expect_local());
-                    let password = option(tcx, fh, "schema", "format", Some("Password"));
+                    let password = set(tcx, fh, "format", "Password");
                     let write_only = flag(tcx, fh, "schema", "write_only")
-                        && !option(tcx, fh, "schema", "write_only", Some("false"));
+                        && !set(tcx, fh, "write_only", "false");
                     let receives =
                         input && Role::Input.reachable(tcx, vh) && Role::Input.reachable(tcx, fh);
                     if (write_only || (receives && password))
@@ -453,57 +455,26 @@ impl Role {
     fn reachable(self, tcx: TyCtxt<'_>, hir: HirId) -> bool {
         let excluded: &[&str] = match self {
             Self::Input => &["skip", "skip_deserializing", "with", "deserialize_with"],
-            Self::Output { .. } => &[
-                "skip",
-                "skip_serializing",
-                "skip_serializing_if",
-                "with",
-                "serialize_with",
-            ],
+            Self::Output { .. } => &["skip", "skip_serializing", "with", "serialize_with"],
         };
         !excluded.iter().any(|key| flag(tcx, hir, "serde", key))
     }
 }
 
-// Read top-level derive-helper tokens; neither comments nor values inside
-// other options (e.g. a description) can grant a serde/schema capability.
-fn option(tcx: TyCtxt<'_>, hir: HirId, attr: &str, key: &str, value: Option<&str>) -> bool {
-    tcx.hir_attrs(hir).iter().any(|a| {
-        let Attribute::DeriveHelper(item) = a else {
-            return false;
-        };
-        if item.path.segments.len() != 1 || item.path.segments[0].as_str() != attr {
-            return false;
-        }
-        let AttrArgs::Delimited(args) = &item.args else {
-            return false;
-        };
-        let tokens: Vec<_> = args.tokens.iter().collect();
-        tokens
-            .split(|tree| matches!(tree, TokenTree::Token(t, _) if t.kind == TokenKind::Comma))
-            .any(|group| {
-                let Some(TokenTree::Token(first, _)) = group.first() else {
-                    return false;
-                };
-                if !matches!(first.kind, TokenKind::Ident(name, _) if name.as_str() == key) {
-                    return false;
-                }
-                let Some(value) = value else { return true };
-                let [_, TokenTree::Token(eq, _), TokenTree::Token(t, _)] = group else {
-                    return false;
-                };
-                eq.kind == TokenKind::Eq
-                    && matches!(t.kind, TokenKind::Ident(name, _) if name.as_str() == value)
-            })
-    })
+fn flag(tcx: TyCtxt<'_>, hir: HirId, attr: &str, key: &str) -> bool {
+    options(tcx, hir, attr)
+        .iter()
+        .any(|o| o.key.as_str() == key)
 }
 
-fn flag(tcx: TyCtxt<'_>, hir: HirId, attr: &str, key: &str) -> bool {
-    option(tcx, hir, attr, key, None)
+fn set(tcx: TyCtxt<'_>, hir: HirId, key: &str, value: &str) -> bool {
+    options(tcx, hir, "schema")
+        .iter()
+        .any(|o| o.key.as_str() == key && o.value.is_some_and(|v| v.as_str() == value))
 }
 
 // Emit invalid exception diagnostics independently of the level being suppressed.
-fn exceptions(tcx: TyCtxt<'_>, hir: HirId, needed: bool) {
+fn exceptions(tcx: TyCtxt<'_>, hir: HirId, needed: bool) -> bool {
     let mut used = false;
     for attr in tcx.hir_attrs(hir) {
         let Attribute::Parsed(AttributeKind::LintCheck(checks)) = attr else {
@@ -521,4 +492,5 @@ fn exceptions(tcx: TyCtxt<'_>, hir: HirId, needed: bool) {
             }
         }
     }
+    used
 }

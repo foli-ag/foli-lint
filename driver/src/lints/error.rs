@@ -1,8 +1,6 @@
 //! Domain and HTTP failure boundaries. Index impls first: derives can follow their use sites.
 use std::collections::{HashMap, HashSet};
 
-use rustc_ast::MetaItemKind;
-use rustc_attr_ir::{AttrArgs, Attribute};
 use rustc_errors::DiagDecorator;
 use rustc_hir as hir;
 use rustc_hir::def::DefKind;
@@ -12,7 +10,9 @@ use rustc_lint::{
     LateContext, LateLintPass, LintContext, LintStore, declare_tool_lint, impl_lint_pass,
 };
 use rustc_middle::ty::{self, Ty, TyCtxt};
-use rustc_span::{Span, Symbol, def_id::DefId};
+use rustc_span::{Span, def_id::DefId};
+
+use super::resolve::{adt, callee, declared_ty, module, options, path, signature};
 
 declare_tool_lint! { pub foli::DOMAIN_ERROR_LOCATION, Deny, "domain errors or conversions outside their feature error module" }
 declare_tool_lint! { pub foli::HTTP_ERROR_LOCATION, Deny, "HTTP problems or conversions outside the destination HTTP error module" }
@@ -34,22 +34,6 @@ impl_lint_pass!(Errors => [DOMAIN_ERROR_LOCATION, HTTP_ERROR_LOCATION, PROBLEM_I
 pub fn register(store: &mut LintStore) {
     store.register_lints(&Errors::lint_vec());
     store.register_late_lint_pass(Box::new(|_| Box::<Errors>::default()));
-}
-
-fn path(tcx: TyCtxt<'_>, id: DefId) -> String {
-    format!(
-        "{}{}",
-        tcx.crate_name(id.krate),
-        tcx.def_path(id).to_string_no_crate_verbose()
-    )
-}
-
-fn module(tcx: TyCtxt<'_>, id: DefId) -> String {
-    let Some(local) = id.as_local() else {
-        return String::new();
-    };
-    tcx.def_path(tcx.parent_module_from_def_id(local).to_def_id())
-        .to_string_no_crate_verbose()
 }
 
 // Only feature modules; CLI commands and root infrastructure have their own contracts.
@@ -78,9 +62,6 @@ fn feature(module: &str) -> Option<String> {
     None
 }
 
-fn adt(ty: Ty<'_>) -> Option<DefId> {
-    ty.peel_refs().ty_adt_def().map(|d| d.did())
-}
 fn anyhow(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
     adt(ty).is_some_and(|id| !id.is_local() && path(tcx, id) == "anyhow::Error")
 }
@@ -100,35 +81,13 @@ fn internal_variant(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
     };
     let mut internal = None;
     for variant in def.variants {
-        let mut marked = false;
-        let mut status = None;
-        for attr in tcx.hir_attrs(variant.hir_id) {
-            let Attribute::DeriveHelper(attr) = attr else {
-                continue;
-            };
-            let AttrArgs::Delimited(args) = &attr.args else {
-                continue;
-            };
-            let Some(items) = MetaItemKind::list_from_tokens(args.tokens.clone()) else {
-                continue;
-            };
-            for m in items {
-                if attr.path.segments.as_ref() == [Symbol::intern("problem")]
-                    && m.has_name(Symbol::intern("internal"))
-                    && m.is_word()
-                {
-                    marked = true;
-                }
-                if attr.path.segments.as_ref() == [Symbol::intern("response")]
-                    && m.has_name(Symbol::intern("status"))
-                {
-                    status = m
-                        .meta_item()
-                        .and_then(|m| m.name_value_literal())
-                        .and_then(|lit| lit.symbol.as_str().replace('_', "").parse::<u16>().ok());
-                }
-            }
-        }
+        let marked = options(tcx, variant.hir_id, "problem")
+            .iter()
+            .any(|o| o.bare && o.key.as_str() == "internal");
+        let status = options(tcx, variant.hir_id, "response")
+            .iter()
+            .rfind(|o| o.key.as_str() == "status")
+            .and_then(|o| o.value?.as_str().replace('_', "").parse::<u16>().ok());
         if marked {
             if internal.is_some()
                 || !matches!(variant.data, hir::VariantData::Unit(..))
@@ -141,17 +100,6 @@ fn internal_variant(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
         }
     }
     internal
-}
-
-fn callee(cx: &LateContext<'_>, expr: &Expr<'_>) -> Option<DefId> {
-    match expr.kind {
-        ExprKind::MethodCall(..) => cx.typeck_results().type_dependent_def_id(expr.hir_id),
-        ExprKind::Call(f, _) => match cx.typeck_results().expr_ty(f).kind() {
-            ty::FnDef(id, _) => Some(id),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 // Walk only expressions belonging to this body (not closures or nested items).
@@ -363,13 +311,7 @@ impl Errors {
         {
             return;
         }
-        let output = tcx
-            .fn_sig(owner)
-            .instantiate_identity()
-            .skip_normalization()
-            .skip_binder()
-            .output();
-        let Some(response) = tcx.get_impl_future_output_ty(output) else {
+        let Some(response) = tcx.get_impl_future_output_ty(signature(tcx, owner).output()) else {
             return;
         };
         let ty::Adt(result_def, args) = response.kind() else {
@@ -426,9 +368,6 @@ impl Errors {
 impl<'tcx> LateLintPass<'tcx> for Errors {
     fn check_crate(&mut self, cx: &LateContext<'tcx>) {
         let tcx = cx.tcx;
-        if tcx.sess.opts.test {
-            return;
-        }
         for item in tcx.hir_free_items() {
             let id = item.owner_id.to_def_id();
             if tcx.def_kind(id) == DefKind::Mod
@@ -469,7 +408,7 @@ impl<'tcx> LateLintPass<'tcx> for Errors {
     }
 
     fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx hir::Item<'tcx>) {
-        if cx.tcx.sess.opts.test || item.span.from_expansion() {
+        if item.span.from_expansion() {
             return;
         }
         let tcx = cx.tcx;
@@ -518,7 +457,7 @@ impl<'tcx> LateLintPass<'tcx> for Errors {
     }
 
     fn check_path(&mut self, cx: &LateContext<'tcx>, p: &hir::Path<'tcx>, hir_id: hir::HirId) {
-        if cx.tcx.sess.opts.test || p.span.from_expansion() {
+        if p.span.from_expansion() {
             return;
         }
         let tcx = cx.tcx;
@@ -532,8 +471,7 @@ impl<'tcx> LateLintPass<'tcx> for Errors {
         }
         if let Some(mut id) = p.res.opt_def_id() {
             if tcx.def_kind(id) == DefKind::TyAlias
-                && let Some(target) =
-                    adt(tcx.type_of(id).instantiate_identity().skip_normalization())
+                && let Some(target) = adt(declared_ty(tcx, id))
             {
                 id = target;
             }
@@ -554,8 +492,7 @@ impl<'tcx> LateLintPass<'tcx> for Errors {
     }
 
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) {
-        if cx.tcx.sess.opts.test
-            || expr.span.from_expansion()
+        if expr.span.from_expansion()
             || !matches!(
                 expr.kind,
                 ExprKind::Match(_, _, hir::MatchSource::Normal)

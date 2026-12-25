@@ -4,6 +4,7 @@ mod error;
 mod groups;
 mod model;
 mod open_api;
+mod resolve;
 mod store;
 mod http {
     pub mod extractor;
@@ -11,10 +12,11 @@ mod http {
     pub mod model;
     pub mod response;
     pub mod router;
+    pub mod state;
 }
 
 use groups::Group;
-use http::handler::HandlerState;
+use http::state::HandlerState;
 use rustc_lint::LintStore;
 
 pub(super) fn register(store: &mut LintStore, aggregates: &str) {

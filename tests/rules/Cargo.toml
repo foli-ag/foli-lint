@@ -1,0 +1,26 @@
+[package]
+name = "rules"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lints.rust]
+dead_code = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(foli_lint)'] }
+
+[features]
+# Check rejected exceptions separately from ordinary lint diagnostics.
+overrides = []
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+foli_axum_cookie = { path = "stubs/foli_axum_cookie" }
+foli_axum_rate_limit = { path = "stubs/foli_axum_rate_limit" }
+sebs_problem = { version = "0.1", features = ["anyhow"] }
+sebs_utoipa_axum = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["macros", "postgres", "runtime-tokio"] }
+utoipa = "6"
+utoipa-axum = "0.3"

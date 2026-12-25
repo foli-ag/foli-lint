@@ -74,12 +74,11 @@ pub(super) struct Exceptions {
 
 impl Exceptions {
     pub(super) fn load(
-        root: &Path,
+        config: &toml::Table,
         sources: &Sources,
         findings: &mut Findings,
     ) -> Result<Self, Box<dyn Error>> {
         let mut policy = Self::default();
-        let config = config::load(root)?;
         let Some(section) = config.get("structure") else {
             return Ok(policy);
         };

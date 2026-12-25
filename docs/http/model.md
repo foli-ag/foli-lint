@@ -42,7 +42,7 @@ pub(super) struct PasskeyCredential {
 }
 ```
 
-[Declare the guard for stable Rust](../architecture.md#stable-rust-and-exceptions). Each open type needs its own nonblank reason. File-wide, module-wide, and unused exceptions are errors. If you flatten a map or write a custom deserializer, test how it handles an extra field before deciding whether to close the object.
+[Declare the guard for stable Rust](../architecture.md#stable-rust-and-exceptions). Each open type needs its own nonblank reason. File-wide, module-wide, group-wide, and unused exceptions are errors. If you flatten a map or write a custom deserializer, test how it handles an extra field before deciding whether to close the object.
 
 ## Name path and query parameters
 
