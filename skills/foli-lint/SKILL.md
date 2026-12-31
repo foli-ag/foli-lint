@@ -8,7 +8,7 @@ description: Use when building, changing or reviewing a Rust Axum feature under 
 The guides below use a fictional `notes` API to illustrate good practices you can apply to your own features.
 
 - [Build POST and GET /notes](references/first-feature.md)
-- [Place modules and split features](references/layout.md)
+- [Place modules and name subfeatures](references/layout.md)
 - [Coordinate writes and inject workflows](references/workflows.md)
 - [Share models across SQL, JSON and schemas](references/models.md)
 - [Borrow a transaction and query SQL files](references/stores.md)

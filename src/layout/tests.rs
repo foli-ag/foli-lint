@@ -99,7 +99,7 @@ fn tests_alone_are_not_an_application() {
 }
 
 #[test]
-fn recursive_roles_splits_and_conditional_modules() {
+fn recursive_roles_and_conditional_modules() {
     let tree = Tree::new(&[
         ("src/lib.rs", "#[cfg(feature=\"off\")] pub mod account;"),
         ("src/account/mod.rs", "mod deletion; mod router;"),
@@ -122,10 +122,14 @@ fn recursive_roles_splits_and_conditional_modules() {
         ("src/account/deletion/http/handler.rs", ""),
         ("src/account/deletion/http/router.rs", ""),
         ("src/account/deletion/http/model.rs", ""),
-        ("src/account/deletion/store.rs", "mod sign_in;"),
-        ("src/account/deletion/store/sign_in.rs", ""),
-        ("src/account/deletion/workflow.rs", "mod sign_in;"),
-        ("src/account/deletion/workflow/sign_in.rs", ""),
+        (
+            "src/account/deletion/store.rs",
+            "impl Store { fn delete() {} }",
+        ),
+        (
+            "src/account/deletion/workflow.rs",
+            "struct Deletion; impl Deletion { fn check() {} }",
+        ),
         ("src/account/deletion/sql/list_v2.sql", ""),
         ("tests/helpers.rs", "not rust"),
     ]);
@@ -222,16 +226,16 @@ fn ownership_is_bidirectional_and_not_inferred_from_matching_names() {
         ("src/lib.rs", "mod a; mod b;"),
         ("src/a/mod.rs", "mod workflow; mod error;"),
         ("src/a/error.rs", ""),
-        ("src/b/mod.rs", "mod store;"),
+        ("src/b/mod.rs", "mod model;"),
         ("src/b/workflow.rs", ""),
-        ("src/b/store.rs", ""),
-        ("src/b/store/query.rs", ""),
+        ("src/b/model/mod.rs", ""),
+        ("src/b/model/serde.rs", ""),
     ]);
     let out = tree.output();
     assert!(out.contains("src/a/mod.rs:1:5"));
     assert!(out.contains("Declare `mod workflow;` in src/b/mod.rs"));
-    assert!(out.contains("Declare `mod query;` in src/b/store.rs"));
-    tree.put("src/b/mod.rs", "mod store { mod query; } mod workflow;");
+    assert!(out.contains("Declare `mod serde;` in src/b/model/mod.rs"));
+    tree.put("src/b/mod.rs", "mod model { mod serde; } mod workflow;");
     assert!(tree.output().contains("inline module bypasses"));
 }
 
@@ -262,14 +266,134 @@ fn an_empty_feature_needs_a_real_role_not_just_an_exempt_asset() {
 }
 
 #[test]
-fn missing_split_topic_never_suggests_an_illegal_mod_rs() {
+fn production_splits_point_to_the_parent_or_a_named_subfeature() {
     let t = Tree::new(&[
-        ("src/main.rs", "mod a;"),
-        ("src/a/mod.rs", "mod store;"),
-        ("src/a/store.rs", "mod read;"),
+        ("src/lib.rs", "mod account;"),
+        ("src/account/mod.rs", "mod deletion;"),
+        ("src/account/deletion/mod.rs", "mod store; mod workflow;"),
+        (
+            "src/account/deletion/workflow.rs",
+            "struct Deletion; mod schedule;",
+        ),
+        (
+            "src/account/deletion/store.rs",
+            "#[cfg(feature = \"off\")] mod schedule;",
+        ),
     ]);
+    // Even a missing module should never suggest creating a production split.
+    for present in [false, true] {
+        if present {
+            t.put(
+                "src/account/deletion/workflow/schedule.rs",
+                "impl super::Deletion {}",
+            );
+            t.put("src/account/deletion/store/schedule.rs", "");
+        }
+        let out = t.output();
+        assert_eq!(out.matches("error[").count(), 2, "{out}");
+        assert_eq!(out.matches("named subfeature").count(), 2, "{out}");
+        for role in ["workflow", "store"] {
+            let base = "src/account/deletion";
+            assert!(
+                out.contains(&format!("internal methods in {base}/{role}.rs")),
+                "{out}"
+            );
+            assert!(out.contains(&format!("{base}/schedule/mod.rs")), "{out}");
+            assert!(out.contains(&format!("{base}/schedule/{role}.rs")), "{out}");
+            assert_eq!(
+                out.contains(&format!("{base}/{role}/schedule.rs")),
+                present,
+                "{out}"
+            );
+            assert!(
+                !out.contains(&format!("{base}/{role}/schedule/mod.rs")),
+                "{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn role_children_must_be_exclusively_test_only() {
+    let t = Tree::new(&[
+        ("src/lib.rs", "mod notes;"),
+        ("src/notes/mod.rs", "mod workflow; mod store;"),
+        (
+            "src/notes/workflow.rs",
+            "struct Notes; #[cfg(test)] mod tests;",
+        ),
+        ("src/notes/workflow/tests.rs", "struct Fixture;"),
+        (
+            "src/notes/store.rs",
+            r#"#[cfg(all(test, unix))] mod fixtures;
+               mod cases;
+               #[cfg(test)] #[path = "../../test/private/store.rs"] mod private;
+               #[cfg(test)] mod inline {}"#,
+        ),
+        ("src/notes/store/fixtures.rs", ""),
+        ("src/notes/store/cases.rs", "#![cfg(test)]"),
+        ("test/private/store.rs", ""),
+    ]);
+    t.assert_clean();
+    crate::workflow::check(&t.sources()).unwrap();
+    for declaration in [
+        "",
+        "mod tests;",
+        "#[cfg(any(test, unix))] mod tests;",
+        "#[cfg(test)] mod tests; #[cfg(not(test))] mod tests;",
+    ] {
+        t.put(
+            "src/notes/workflow.rs",
+            &format!("struct Notes; {declaration}"),
+        );
+        let out = t.output();
+        assert_eq!(out.matches("error[").count(), 1, "{declaration}: {out}");
+        assert!(
+            out.contains("Only test modules") && out.contains("workflow/tests.rs"),
+            "{out}"
+        );
+    }
+    t.put(
+        "src/notes/workflow.rs",
+        "struct Notes; #[cfg(test)] mod tests; #[cfg(test)] mod missing;",
+    );
     let out = t.output();
-    assert!(out.contains("src/a/store/read.rs") && !out.contains("read/mod.rs"));
+    assert!(
+        out.contains("Restore src/notes/workflow/missing.rs"),
+        "{out}"
+    );
+}
+
+#[test]
+fn role_file_exceptions_are_scoped_and_do_not_waive_ownership() {
+    let t = Tree::new(&[
+        ("src/main.rs", "mod notes;"),
+        ("src/notes/mod.rs", "mod store; mod workflow;"),
+        ("src/notes/store.rs", "mod list; mod insert;"),
+        ("src/notes/store/list.rs", ""),
+        ("src/notes/store/insert.rs", ""),
+        ("src/notes/workflow.rs", "struct Notes;"),
+        ("src/notes/workflow/create.rs", ""),
+    ]);
+    t.except(&["src/notes/store/list.rs", "src/notes/workflow/"]);
+    let out = t.output();
+    assert_eq!(out.matches("error[").count(), 2, "{out}");
+    assert!(
+        out.contains("store/insert.rs") && !out.contains("store/list.rs"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Declare `mod create;` in src/notes/workflow.rs"),
+        "{out}"
+    );
+    t.put("src/notes/workflow.rs", "struct Notes; mod create;");
+    t.except(&["src/notes/store/*.rs", "src/notes/workflow/"]);
+    t.assert_clean();
+    t.put(
+        "src/notes/workflow.rs",
+        "struct Notes; #[cfg(test)] mod create;",
+    );
+    assert!(t.output().contains("unused layout exception"));
 }
 
 #[test]

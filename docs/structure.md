@@ -30,11 +30,7 @@ Use this as a map, not a list of files to create:
 notes/
 ├── mod.rs           Declare modules and re-export public items
 ├── workflow.rs      Coordinate a use case
-├── workflow/
-│   └── <topic>.rs
 ├── store.rs         Run database operations
-├── store/
-│   └── <topic>.rs
 ├── sql/
 │   └── <query>.sql
 ├── model/
@@ -56,19 +52,29 @@ notes/
 │   ├── response.rs   Set headers, cookies, or redirects
 │   └── error.rs      Explain failures to clients
 └── revisions/        A subfeature with the same layout
+    ├── mod.rs
+    ├── workflow.rs
+    ├── store.rs
+    └── sql/
+        └── list.sql
 ```
 
-Each feature needs `mod.rs` and at least one of the roles above or a subfeature. Use `snake_case` for directory names. Names like `store`, `model`, and `http` have specific meanings, so you can’t reuse them as feature names.
+Each feature needs `mod.rs` and at least one of the roles above or a subfeature. Use `snake_case` for directory names. Names like `workflow`, `store`, `model`, and `http` have specific meanings, so you can’t reuse them as feature names.
 
 Both `model/` and `http/` need their own `mod.rs` and accept only the files shown. If you add `http/handler.rs`, add `http/router.rs` too, and vice versa. A feature’s top-level `router.rs` merges subfeatures; it can’t register the feature’s own operations in place of `http/router.rs`.
 
-## Split a file or add a subfeature?
+## Keep a method or add a subfeature?
 
-**Split a file** when the same [workflow](workflow.md) or [store](store.md) is getting long. For example, move listing queries into `notes/store/list.rs` and declare `mod list;` in `notes/store.rs`. The caller still uses `tx.notes()`.
+`foli::project_structure` rejects production files like `notes/workflow/create.rs` and `notes/store/list.rs`. Remove the old files and their `mod` declarations. Where the code goes depends on what it does:
 
-Keep the main `store.rs` or `workflow.rs` alongside the directory. Use one level of `snake_case.rs` files inside it, without a second `mod.rs`. Keep queries in `notes/sql/`, one `snake_case.sql` file per query, even when the Rust code lives in `notes/store/`.
+- **An operation on notes** stays in `notes/workflow.rs` or `notes/store.rs`, including its private helpers. For example, put the `list` method on the notes store and its query in `notes/sql/list.sql`.
+- **A distinct capability**, such as revision history, gets a named subfeature. Declare `mod revisions;` in `notes/mod.rs`. In `notes/revisions/mod.rs`, declare just the roles it needs, such as `mod workflow;` and `mod store;`. Its [workflow](workflow.md) lives in `notes/revisions/workflow.rs`. Its [store](store.md#follow-the-feature-path) lives in `notes/revisions/store.rs`, uses `notes/revisions/sql/`, and is reached through `tx.notes().revisions()`.
 
-**Add a subfeature** when part of the feature needs its own workflow or store. For revision history, create `notes/revisions/mod.rs` and declare `mod revisions;` in `notes/mod.rs`. A revision store now has its own path: `tx.notes().revisions()`.
+Keep one `snake_case.sql` file per query in the owning feature’s `sql/` directory.
+
+## Test modules
+
+For unit tests, use an inline `#[cfg(test)] mod tests { … }` or declare `#[cfg(test)] mod tests;` in the role file. For example, the latter in `notes/store.rs` loads `notes/store/tests.rs`. Direct `snake_case.rs` files under `workflow/` and `store/` must be test-only. Naming a file `tests.rs` or gating it on a Cargo feature isn’t enough.
 
 ## When a file looks right but still fails
 

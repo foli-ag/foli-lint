@@ -12,7 +12,7 @@ These checks read the files in `src/`, including code behind disabled `cfg` flag
 
 | Rule | Group | What it checks |
 | --- | --- | --- |
-| [`foli::project_structure`](structure.md) | `structure` | Checks entry points, feature layouts, split modules, SQL paths, exceptions, and the links between files and module declarations. Requires handlers and routers in pairs. Rejects symlinks and most path redirects. |
+| [`foli::project_structure`](structure.md) | `structure` | Checks entry points, features and subfeatures, SQL paths, exceptions, and module ownership. Requires handlers and routers in pairs. Rejects production modules under `workflow/` or `store/`, symlinks, and most path redirects. |
 | [`foli::multiple_workflows`](workflow.md#one-struct-per-workflow) | `structure` | Reports each struct after the first in `workflow.rs`, including local and nested declarations. You can’t suppress this check. Old `struct_in_workflow` markers are unused exceptions. |
 | [`foli::missing_workflow`](workflow.md#when-theres-no-workflow-struct) | `structure` | Reports a `workflow.rs` without a struct. Checks the exception on the parent’s `mod workflow;` and reports it once the file has a struct. |
 

@@ -36,7 +36,7 @@ pub(crate) struct Notes {
 
 Use the plural of the entity name for the workflow: `Note` is one note, and `Notes` creates and lists notes. This is a naming convention, not a lint requirement. Construct the workflow in `src/state.rs` and [give it to the handler through `FromRef`](http/handler.md#extract-the-workflow).
 
-If you see `foli::multiple_workflows`, move value types to [`model/mod.rs`](model.md). If the second struct represents a different workflow, give it a [subfeature](structure.md#split-a-file-or-add-a-subfeature).
+Keep internal methods on `Notes` in `notes/workflow.rs`, not in `notes/workflow/create.rs`. If you see `foli::multiple_workflows`, move value types to [`model/mod.rs`](model.md). Give a different workflow a [named subfeature](structure.md#keep-a-method-or-add-a-subfeature) with its own `mod.rs` and `workflow.rs`.
 
 The source check counts every struct you write in the file, including local and nested structs and those in mutually exclusive `cfg` branches. It doesn’t expand macros. You can’t suppress extra structs or select one with the old `foli::struct_in_workflow` marker. Remove that marker and any empty `cfg_attr` wrapper.
 

@@ -54,7 +54,7 @@ impl<C: AsMut<PgConnection>> NotesStore<'_, C> {
 
 The [`Note` model](model.md#return-the-row-you-selected) matches the columns in `RETURNING`. The handler can return it as JSON without copying the fields.
 
-If you split the method into `notes/store/insert.rs`, the query stays in `notes/sql/insert.sql`. Inline SQL, `query_scalar!`, and `query_file!` trigger `foli::store_query_file`, even when the statement returns nothing.
+Inline SQL, `query_scalar!`, and `query_file!` trigger `foli::store_query_file`, even when the statement returns nothing.
 
 <a id="folistore_query_model"></a>
 
@@ -102,7 +102,9 @@ A parent with no queries of its own can provide a handle just to group its child
 
 ## When the store grows
 
-Keep one store and one matching extension trait per feature. You can split methods across [implementation files](structure.md#split-a-file-or-add-a-subfeature) without adding more accessors. A proof type that only the store can construct can live beside it.
+Keep one store and one matching extension trait per feature. Keep methods and private helpers in `store.rs`, not `store/<topic>.rs`. A proof type that only the store can construct can live beside it.
+
+If the operations belong to a [named subfeature](structure.md#keep-a-method-or-add-a-subfeature), give it its own store and extension trait. Move its queries and projections with it: for example, `notes/revisions/sql/list.sql` and `notes/revisions/model/mod.rs`.
 
 `foli::store_method` warns about async methods without `&mut self` and visible free functions that run queries. Put those operations on the store. Private helpers and conversions can stay separate.
 

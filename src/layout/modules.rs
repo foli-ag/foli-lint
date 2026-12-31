@@ -7,7 +7,7 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{Attribute, ItemMod, Meta, Token};
 
-use super::{Findings, Role, Sources, location};
+use super::{Findings, Role, Sources, implementation_help, location};
 
 impl Sources {
     fn module_dir(&self, file: &Path) -> PathBuf {
@@ -31,6 +31,33 @@ impl Sources {
         let target = dir.join("workflow.rs");
         (self.files.contains(&target) && !self.files.contains(&dir.join("workflow/mod.rs")))
             .then_some(target)
+    }
+
+    /// A test-like filename isn't enough. Every declaration that can load
+    /// the default file must be test-only, even in disabled cfg branches.
+    pub(super) fn test_module(&self, file: &Path) -> bool {
+        if self.syntax.get(file).is_some_and(|f| test_only(&f.attrs)) {
+            return true;
+        }
+        let owner = file.parent().unwrap().with_extension("rs");
+        let Some(parent) = self.syntax.get(&owner) else {
+            return false;
+        };
+        let name = file.file_stem().unwrap().to_str().unwrap_or_default();
+        let mut found = false;
+        for item in &parent.items {
+            if let syn::Item::Mod(module) = item
+                && module.content.is_none()
+                && module.ident.unraw() == name
+                && !module.attrs.iter().any(|a| a.path().is_ident("path"))
+            {
+                if !test_only(&module.attrs) && !test_only(&parent.attrs) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
     }
 
     fn owner_hint(&self, file: &Path) -> Option<PathBuf> {
@@ -148,15 +175,15 @@ fn has_path(meta: &Meta) -> bool {
 }
 
 impl Declarations<'_> {
-    fn destination(&self, name: &str, direct: &Path, nested: &Path) -> String {
+    fn destination(&self, name: &str, direct: &Path, nested: &Path, test: bool) -> String {
         let role = self.roles.get(&self.dir).copied().or_else(|| {
-            // A split may not exist yet when the first topic is declared.
+            // The child directory may not exist yet.
             let parent = self.roles.get(self.dir.parent()?)?;
             parent.child(self.dir.file_name()?.to_str()?)
         });
         let file = format!("{name}.rs");
         match role {
-            Some(role) if role.allows(&file) => {
+            Some(role) if role.allows(&file, || test) => {
                 format!("Restore {}, or remove the declaration.", direct.display())
             }
             Some(role)
@@ -170,7 +197,8 @@ impl Declarations<'_> {
                     nested.display()
                 )
             }
-            Some(Role::Http | Role::Model | Role::Sql | Role::Split) => {
+            Some(Role::TestModules) => implementation_help(&self.dir, name),
+            Some(Role::Http | Role::Model | Role::Sql) => {
                 "Remove this declaration or move the implementation to its owning feature role."
                     .into()
             }
@@ -302,7 +330,7 @@ impl<'ast> Visit<'ast> for Declarations<'_> {
                     "project_structure",
                     &at,
                     format!("`mod {name};` has no source file"),
-                    self.destination(&name, &direct, &nested),
+                    self.destination(&name, &direct, &nested, test),
                 );
                 return;
             }

@@ -206,7 +206,7 @@ enum Role {
     Feature,
     Http,
     Model,
-    Split,
+    TestModules,
     Sql,
     // An otherwise invalid ancestor of a matched file. Its siblings do not
     // inherit permission and neither do other files below it.
@@ -242,7 +242,7 @@ fn snake(name: &str) -> bool {
 }
 
 impl Role {
-    fn allows(self, file: &str) -> bool {
+    fn allows(self, file: &str, test_only: impl FnOnce() -> bool) -> bool {
         match self {
             Self::Root => matches!(
                 file,
@@ -257,7 +257,9 @@ impl Role {
             Self::Feature => file == "mod.rs" || FEATURE_FILES.contains(&file),
             Self::Http => file == "mod.rs" || HTTP_FILES.contains(&file),
             Self::Model => matches!(file, "mod.rs" | "serde.rs" | "sqlx.rs" | "utoipa.rs"),
-            Self::Split => file != "mod.rs" && file.strip_suffix(".rs").is_some_and(snake),
+            Self::TestModules => {
+                file != "mod.rs" && file.strip_suffix(".rs").is_some_and(snake) && test_only()
+            }
             Self::Sql => file.strip_suffix(".sql").is_some_and(snake),
             Self::Traversal => false,
         }
@@ -268,7 +270,7 @@ impl Role {
             (Self::Feature, "model") => Some(Self::Model),
             (Self::Feature, "http") => Some(Self::Http),
             (Self::Feature, "sql") => Some(Self::Sql),
-            (Self::Feature, "store" | "workflow") => Some(Self::Split),
+            (Self::Feature, "store" | "workflow") => Some(Self::TestModules),
             (
                 Self::Root | Self::Feature,
                 "model" | "http" | "sql" | "store" | "workflow" | "mod" | "error" | "lifecycle"
@@ -278,6 +280,23 @@ impl Role {
             _ => None,
         }
     }
+}
+
+fn implementation_help(dir: &Path, topic: &str) -> String {
+    let feature = dir.parent().unwrap();
+    let role = dir.file_name().unwrap().to_string_lossy();
+    let name = if Role::Feature.child(topic) == Some(Role::Feature) {
+        topic
+    } else {
+        "<name>"
+    };
+    let child = feature.join(name);
+    format!(
+        "Only test modules belong under {role}/. Keep internal methods in {}.rs, or declare a named subfeature in {}/mod.rs with its own {2}/mod.rs and {2}/{role}.rs.",
+        dir.display(),
+        feature.display(),
+        child.display()
+    )
 }
 
 struct Layout<'a> {
@@ -324,7 +343,7 @@ impl Layout<'_> {
                 let child = role.child(name);
                 let required = match child {
                     Some(Role::Feature | Role::Http | Role::Model) => Some(path.join("mod.rs")),
-                    Some(Role::Split) => Some(path.with_extension("rs")),
+                    Some(Role::TestModules) => Some(path.with_extension("rs")),
                     _ => None,
                 };
                 if let Some(child) = child
@@ -341,18 +360,22 @@ impl Layout<'_> {
                 } else {
                     let help = if role == Role::Feature && name == "handlers" {
                         Self::handlers_help(dir)
+                    } else if child == Some(Role::TestModules) {
+                        implementation_help(path, "")
                     } else if let Some(required) = required {
                         format!(
                             "Put the module entry point in {} and declare `mod {name};` in {}.",
                             required.display(),
                             self.owner(dir).display()
                         )
-                    } else if role == Role::Split && name == "sql" {
+                    } else if role == Role::TestModules && name == "sql" {
                         format!(
                             "Move these queries to {}/sql/ beside {}.rs.",
                             dir.parent().unwrap().display(),
                             dir.display()
                         )
+                    } else if role == Role::TestModules {
+                        implementation_help(dir, name)
                     } else if matches!(role, Role::Root | Role::Feature) {
                         "Use a snake_case feature directory with mod.rs and a role; reserve role names for their documented layout.".into()
                     } else {
@@ -366,7 +389,7 @@ impl Layout<'_> {
                         &help,
                     );
                 }
-            } else if role.allows(name) {
+            } else if role.allows(name, || self.sources.test_module(path)) {
                 has_role |= name != "mod.rs";
             } else if !self.exceptions.permits(path, false) {
                 let help = self.file_help(dir, role, name);
@@ -426,8 +449,8 @@ impl Layout<'_> {
             (Role::Feature, _) => format!("Put use cases in {0}/workflow.rs, create a subfeature with mod.rs, or document a dedicated adapter in foli-lint.toml.", dir.display()),
             (Role::Http, _) => "Use handler.rs, router.rs, extractor.rs, model.rs, response.rs or error.rs for this HTTP role.".into(),
             (Role::Model, _) => "Put domain types in model/mod.rs; use serde.rs, sqlx.rs or utoipa.rs only for those integrations.".into(),
-            (Role::Split, file) if file.ends_with(".sql") => format!("Move the query to {}/{file}.", dir.parent().unwrap().join("sql").display()),
-            (Role::Split, _) => format!("Use direct snake_case topic.rs files; declare each in {}.rs, not mod.rs.", dir.display()),
+            (Role::TestModules, file) if file.ends_with(".sql") => format!("Move the query to {}/{file}.", dir.parent().unwrap().join("sql").display()),
+            (Role::TestModules, _) => implementation_help(dir, name.trim_end_matches(".rs")),
             (Role::Sql, _) => "Use only direct snake_case query.sql files in sql/.".into(),
             _ => "Move this file into its feature role or document this specific infrastructure path in foli-lint.toml.".into(),
         }

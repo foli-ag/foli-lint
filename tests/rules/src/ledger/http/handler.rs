@@ -9,6 +9,7 @@ use crate::{
         LedgerWorkflow,
         error::LedgerError,
         model::{Entry, Tally},
+        reports::Reports,
     },
     state::AppState,
 };
@@ -59,6 +60,10 @@ fn peek(_db: &mut PgConnection) {} //~ http_persistence
 
 fn build() -> LedgerWorkflow {
     LedgerWorkflow::default() //~ handler_workflow_construction
+}
+
+fn build_reports() -> Reports {
+    Reports::default() //~ handler_workflow_construction
 }
 
 #[derive(Problem)]

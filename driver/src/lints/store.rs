@@ -31,7 +31,8 @@ pub fn register(store: &mut LintStore) {
 
 #[derive(Default)]
 struct Stores {
-    // Keyed by module, not file: operations in child modules have the same owner.
+    // Inline and layout-exempt child modules still belong to this store.
+    // A named subfeature's store.rs is discovered independently.
     features: HashMap<DefId, Feature>,
     owners: HashMap<DefId, DefId>,
     access: HashMap<DefId, Vec<Edge>>,
@@ -839,7 +840,7 @@ impl<'tcx> LateLintPass<'tcx> for Stores {
                     item.hir_id(),
                     ident.span,
                     "a feature has more than one store",
-                    "use the existing store or split this entity into a subfeature with its own store.rs",
+                    "keep methods on the existing store or give this entity a named subfeature with its own store.rs and extension trait",
                 );
             }
         }

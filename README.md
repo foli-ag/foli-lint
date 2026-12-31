@@ -46,6 +46,8 @@ Use the **defining Rust path** of a struct, enum or union, not `crate::`, a depe
 
 In a workspace with several packages, choose one with `-p`. Put Cargo options after `--`: use `--manifest-path` to locate a different workspace, and `--lib`, `--bin NAME` or `--features` to select what Cargo compiles. The source checks always read all of `src/`.
 
+Keep internal methods in `workflow.rs` or `store.rs`. For a distinct capability, add a [named subfeature](docs/structure.md#keep-a-method-or-add-a-subfeature) with its own roles instead of splitting production code into `workflow/<topic>.rs` or `store/<topic>.rs`.
+
 The sole struct in [`workflow.rs`](docs/workflow.md) is the workflow. Remove old `foli::struct_in_workflow` markers. Additional structs are errors. If the file intentionally has no struct, put a [reasoned omission](docs/architecture.md#stable-rust-and-exceptions) on the parent `mod workflow;`. For layout exceptions, put [`foli-lint.toml`](docs/architecture.md#layout-exceptions) beside the selected package’s `Cargo.toml`.
 
 Keep [store queries](docs/store.md#folistore_query_model) in the feature’s `sql/` directory. When SQLx proves zero or one output column, use `query_file_scalar!` without an exception. Remove old `foli::store_query_model` allows. Use `query_file_as!` for projections into the feature’s `model/mod.rs`. Inline SQL is still rejected.

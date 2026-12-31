@@ -2,6 +2,7 @@
 mod error;
 mod http;
 mod model;
+mod reports;
 mod store;
 mod workflow;
 

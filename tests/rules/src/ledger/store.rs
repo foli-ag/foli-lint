@@ -29,6 +29,10 @@ struct Stray {
 }
 
 impl LedgerStore<'_> {
+    pub(super) fn connection(&mut self) -> &mut PgConnection {
+        self.db
+    }
+
     pub(crate) async fn entries(&mut self) -> sqlx::Result<Vec<Entry>> {
         sqlx::query_file_as!(Entry, "src/ledger/sql/entries.sql") //~ model_explicit_projection
             .fetch_all(&mut *self.db)
